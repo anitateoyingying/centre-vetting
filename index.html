@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Centre Self-Appraisal Vetting</title>
+<link rel="icon" href="logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Nunito:ital,wght@0,400;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+<script src="vendor/jszip.min.js" defer></script>
+<script src="vendor/docx.umd.js" defer></script>
+<script src="js/rubric.js" defer></script>
+<script src="js/sa-parser.js" defer></script>
+<script src="js/docx-annotate.js" defer></script>
+<script src="js/ui-kit.js" defer></script>
+<script src="js/checks.js" defer></script>
+<script src="js/report-view.js" defer></script>
+<script src="js/review-view.js" defer></script>
+<script src="js/export-summary.js" defer></script>
+<script src="js/app.js" defer></script>
+</head>
+<body>
+<div class="rainbow-strip" aria-hidden="true"></div>
+
+<nav class="topbar" aria-label="Site tools">
+  <a class="topbar-brand" href="https://anitateoyingying.github.io/class-progress-analyser/index.html"><img src="logo.png" alt=""><span>Anita's Toolkit</span></a>
+  <div class="topbar-links">
+    <a class="topbar-link" href="https://anitateoyingying.github.io/class-progress-analyser/index.html"><span class="icon">📊</span><span>Class Analyser</span></a>
+    <a class="topbar-link" href="https://anitateoyingying.github.io/class-progress-analyser/audit/index.html" data-portal="restricted"><span class="icon">📋</span><span>Curriculum Audit</span></a>
+    <a class="topbar-link" href="https://anitateoyingying.github.io/class-progress-analyser/lesson-plans/index.html" data-portal="restricted"><span class="icon">📚</span><span>Lesson Plans</span></a>
+    <a class="topbar-link active" href="./index.html" aria-current="page"><span class="icon">📝</span><span>SA Vetting</span></a>
+  </div>
+</nav>
+
+<div id="gate" class="gate hidden">
+  <div class="gate-card pop-in">
+    <img src="logo.png" alt="" class="gate-logo">
+    <h1>Centre Self-Appraisal Vetting</h1>
+    <p>Enter the app password to continue.</p>
+    <form id="gate-form">
+      <input type="password" id="gate-input" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+      <button type="submit" id="gate-btn">Enter</button>
+    </form>
+    <p id="gate-error" class="gate-error hidden" role="alert"></p>
+  </div>
+</div>
+
+<main id="app" class="hidden">
+  <header class="app-header rise-1">
+    <img src="logo.png" alt="Logo" class="header-logo">
+    <div>
+      <h1>Centre Self-Appraisal Vetting</h1>
+      <p class="subtitle">Upload a preschool's SPARK 2.0 self-appraisal report (.docx) to check that items 1.1 to 4.1 are complete and to vet Bands 1 to 3.</p>
+    </div>
+    <button id="lock-btn" class="ghost-btn" title="Close the report and lock the app">Lock</button>
+  </header>
+
+  <section id="dropzone" class="dropzone rise-2" tabindex="0" role="button" aria-label="Upload a self-appraisal report (.docx)">
+    <input type="file" id="file-input" accept=".docx" hidden>
+    <svg class="drop-icon" viewBox="0 0 48 48" aria-hidden="true">
+      <path d="M24 6 L24 30 M14 20 L24 30 L34 20" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M8 34 L8 40 Q8 42 10 42 L38 42 Q40 42 40 40 L40 34" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <p class="drop-title" id="drop-title">Drop the self-appraisal report (.docx) here or click to browse</p>
+    <p class="privacy">The report is read in your browser. Only the answers for items 1.1 to 4.1 (Bands 1 to 3) are sent for AI vetting, to Google and Mistral AI services. Nothing is stored by this tool, but those services may keep the text, have people review it and use it to improve their products.</p>
+  </section>
+
+  <div id="global-errors" aria-live="assertive"></div>
+  <p id="vet-status" class="sr-only" role="status"></p>
+
+  <section id="report-card" class="card hidden" aria-label="Completeness"></section>
+  <section id="review-card" class="card hidden" aria-label="Review"></section>
+  <section id="export-card" class="card hidden" aria-label="Export">
+    <h2>Export</h2>
+    <p class="note">Both files contain open comments only. Dismissed comments and comments left without text are not exported.</p>
+    <div class="export-bar">
+      <label class="field">Comment author
+        <input type="text" id="author-input" value="Programme Specialist" maxlength="60" autocomplete="off">
+      </label>
+      <button id="download-vetted">Download vetted report (.docx)</button>
+      <button id="download-summary" class="ghost-btn">Download vetting summary (.docx)</button>
+    </div>
+    <div id="export-error" role="alert"></div>
+  </section>
+
+  <footer class="app-footer">
+    <p class="muted">Copyright 2025-2026 Anita Teo</p>
+  </footer>
+</main>
+
+<div id="confetti-layer" aria-hidden="true"></div>
+
+</body>
+</html>

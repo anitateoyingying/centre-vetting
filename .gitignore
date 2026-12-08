@@ -1,0 +1,17 @@
+# vetting guidance is distilled from internal decks — deployed to the edge function, never published
+supabase/functions/centre-vetting/guidance.ts
+supabase/.temp/
+# real or sample self-appraisal reports — never commit
+*.docx
+*.pptx
+node_modules/
+.DS_Store
+# anything else from the private working folder that could be copied in by mistake
+guidance*.json
+*.pdf
+*.ppt
+*.doc
+deck_*.txt
+user_notes.md
+.vetting_pw
+.env*
