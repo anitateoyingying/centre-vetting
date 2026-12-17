@@ -11,9 +11,14 @@
   const BAND_HEADING = /^(\d\.\d) ?([A-C]) ?Band ?(\d)$/i; // tested on whitespace-squashed text
   const PLACEHOLDER = "provide your response here, if any.";
   const OPTIONAL_QUESTION = /^additional information/i;
+  // A row that some versions of the template add under the rubric's questions. Where a band table has it, it is
+  // read as one more (optional) question, numbered after the rubric's last one.
+  const STRENGTH_ROW = /\bstrength or an? area for growth\b/i;
+  const STRENGTH_QUESTION = "You may indicate if this strand is a Strength or an Area for Growth and the reason (s).";
   const PRESCHOOL_LABEL = /^name of (the )?preschool/i;
   const MAX_BAND_IN_SCOPE = 3;
   const MATCH_CHARS = 40;
+  const HEADING_ROWS = 3; // the band heading is looked for in the first rows of a table
   const DEFAULT_DOCUMENT_PATH = "word/document.xml";
   const MAX_DOCUMENT_BYTES = 40 * 1024 * 1024; // unpacked size of the main part; a real report is a few MB
 
@@ -128,20 +133,26 @@
     return squash(rowCells(tr).map(cellText).join(" "));
   }
 
+  // The shading of a row: the fill colour of its first shaded cell, or "" when no cell is shaded.
+  function rowFill(tr) {
+    const fills = rowCells(tr).flatMap((tc) => structural(tc, ["tcPr"]))
+      .flatMap((tcPr) => structural(tcPr, ["shd"])).map((shd) => wAttr(shd, "fill").toUpperCase());
+    return fills.find((fill) => !["", "AUTO", "FFFFFF"].includes(fill)) || "";
+  }
+
   // The template shades question rows grey; answer rows are unshaded.
   function isShadedRow(tr) {
-    return rowCells(tr).some((tc) =>
-      structural(tc, ["tcPr"]).some((tcPr) =>
-        structural(tcPr, ["shd"]).some((shd) => !["", "auto", "FFFFFF"].includes(wAttr(shd, "fill").toUpperCase()))));
+    return rowFill(tr) !== "";
   }
 
   function wElements(root, name) {
     return Array.from(root.getElementsByTagNameNS("*", name)).filter((el) => isW(el, name));
   }
 
+  // The heading is the first row with text: some versions of the template open each band table with an empty row.
   function bandIdOfTable(tbl) {
-    const rows = tableRows(tbl);
-    const match = rows.length ? BAND_HEADING.exec(rowText(rows[0])) : null;
+    const heading = tableRows(tbl).slice(0, HEADING_ROWS).map(rowText).find(Boolean);
+    const match = heading ? BAND_HEADING.exec(heading) : null;
     return match ? `${match[1]}${match[2].toUpperCase()}-B${match[3]}` : null;
   }
 
@@ -202,43 +213,109 @@
     return best;
   }
 
-  // Fallback for a reworded question: a shaded row numbered "<n>." between its neighbours' rows.
-  function numberedRow(rows, texts, rowOf, questions, k) {
+  // The fills that mark a question row in this table: those of the question rows recognised by their wording (in
+  // the template every question row has one grey). Where no row was recognised by wording, the commonest fill among
+  // the shaded rows under the heading that are directly followed by an unshaded row (a question, then its answer).
+  // A row shaded in any other colour is the centre's own shading of an answer, never a question row.
+  function questionFills(rows, headingRow, textMatched) {
+    const matched = new Set(textMatched.map((i) => rowFill(rows[i])).filter(Boolean));
+    if (matched.size) return matched;
+    const headingFill = rowFill(rows[headingRow]);
+    const counts = new Map();
+    rows.forEach((row, i) => {
+      const fill = rowFill(row);
+      const answerFollows = i + 1 < rows.length && !isShadedRow(rows[i + 1]);
+      if (i > headingRow + 1 && fill && fill !== headingFill && answerFollows) counts.set(fill, (counts.get(fill) || 0) + 1);
+    });
+    const commonest = Array.from(counts).reduce((best, entry) => (best && best[1] >= entry[1] ? best : entry), null);
+    return new Set(commonest ? [commonest[0]] : []);
+  }
+
+  // Fallback for a reworded question: a question-shaded row numbered "<n>." between its neighbours' rows.
+  function numberedRow(rows, texts, headingRow, rowOf, questions, k, fills) {
     const before = questions.slice(0, k).map((q) => rowOf.get(q.n)).filter((i) => i !== undefined);
     const after = questions.slice(k + 1).map((q) => rowOf.get(q.n)).filter((i) => i !== undefined);
-    const from = Math.max(0, ...before) + 1;
+    const from = Math.max(headingRow, ...before) + 1;
     const to = Math.min(rows.length, ...after);
     const numbered = new RegExp(`^${questions[k].n}\\s*[.)]`);
     for (let i = from; i < to; i += 1) {
-      if (numbered.test(texts[i]) && isShadedRow(rows[i])) return i;
+      if (numbered.test(texts[i]) && fills.has(rowFill(rows[i]))) return i;
     }
     return -1;
   }
 
-  // → Map question n → index of its row in `rows` (questions that cannot be found are absent).
+  // Rows under the band's heading, standard and indicators that are shaded like a question row and that no question
+  // has claimed. The heading rows are told apart by their own shading, which the question rows do not share. A row
+  // shaded differently (an answer the centre highlighted) is not one of them: it stays part of the answer above it.
+  function unclaimedQuestionRows(rows, headingRow, rowOf, fills) {
+    const taken = new Set(rowOf.values());
+    const headingFill = rowFill(rows[headingRow]);
+    return rows.map((row, i) => i).filter((i) =>
+      i > headingRow + 1 && !taken.has(i) && fills.has(rowFill(rows[i])) && rowFill(rows[i]) !== headingFill && rowText(rows[i]));
+  }
+
+  // Last resort, for a version of the template that words its questions differently and does not number them:
+  // the questions still not found take, in order, the unclaimed question-shaded rows that lie between the rows of
+  // their found neighbours. → the numbers of the questions placed this way.
+  function matchByOrder(rows, headingRow, rowOf, questions, fills) {
+    const free = unclaimedQuestionRows(rows, headingRow, rowOf, fills);
+    const placed = [];
+    let after = 0;
+    questions.forEach((q, k) => {
+      if (rowOf.has(q.n)) {
+        after = rowOf.get(q.n);
+        return;
+      }
+      const later = questions.slice(k + 1).map((next) => rowOf.get(next.n)).filter((i) => i !== undefined);
+      const before = Math.min(rows.length, ...later);
+      const i = free.find((row) => row > after && row < before);
+      if (i === undefined) return;
+      rowOf.set(q.n, i);
+      placed.push(q.n);
+      after = i;
+    });
+    return placed;
+  }
+
+  // → { rowOf: Map question n → index of its row in `rows` (questions that cannot be found are absent),
+  //     byOrder: numbers of the questions whose row was recognised by its position only,
+  //     unknownRows: indexes of the question rows left over, which belong to no question of the current template }
   function matchQuestionRows(rows, questions) {
     const texts = rows.map(rowText);
     const wanted = questions.map((q) => normaliseQuestion(q.text));
     const rowOf = new Map();
+    const headingRow = Math.max(0, texts.findIndex(Boolean));
     texts.forEach((text, i) => {
-      const k = i === 0 ? -1 : bestQuestion(text, wanted);
+      const k = i <= headingRow ? -1 : bestQuestion(text, wanted);
       if (k >= 0 && !rowOf.has(questions[k].n)) rowOf.set(questions[k].n, i);
     });
+    if (!rows.length) return { rowOf, byOrder: [], unknownRows: [] };
+    const fills = questionFills(rows, headingRow, Array.from(rowOf.values()));
     questions.forEach((q, k) => {
       if (rowOf.has(q.n)) return;
-      const i = numberedRow(rows, texts, rowOf, questions, k);
+      const i = numberedRow(rows, texts, headingRow, rowOf, questions, k, fills);
       if (i >= 0) rowOf.set(q.n, i);
     });
-    return rowOf;
+    const byOrder = matchByOrder(rows, headingRow, rowOf, questions, fills);
+    return { rowOf, byOrder, unknownRows: unclaimedQuestionRows(rows, headingRow, rowOf, fills) };
   }
 
-  // Everything between a question row and the next question row is that question's answer.
-  function answerCellsByQuestion(rows, rowOf) {
+  // The rubric's questions, plus the "Strength or Area for Growth" row when this band table has one.
+  function questionsOf(entry, rows) {
+    if (!rows.some((row) => isShadedRow(row) && STRENGTH_ROW.test(rowText(row)))) return entry.questions;
+    const n = Math.max(0, ...entry.questions.map((q) => q.n)) + 1;
+    return [...entry.questions, { n, text: STRENGTH_QUESTION, hint: "", optional: true }];
+  }
+
+  // Everything between a question row and the next question row is that question's answer. A question row the
+  // current template does not have (`unknownRows`) is itself left out: its wording is not part of any answer.
+  function answerCellsByQuestion(rows, rowOf, unknownRows) {
     const starts = Array.from(rowOf.entries()).sort((a, b) => a[1] - b[1]);
     const cells = new Map();
     starts.forEach(([n, rowIndex], k) => {
       const end = k + 1 < starts.length ? starts[k + 1][1] : rows.length;
-      cells.set(n, rows.slice(rowIndex + 1, end).flatMap(rowCells));
+      const answerRows = rows.slice(rowIndex + 1, end).filter((row, i) => !unknownRows.includes(rowIndex + 1 + i));
+      cells.set(n, answerRows.flatMap(rowCells));
     });
     return cells;
   }
@@ -308,7 +385,7 @@
     const question = {
       n: rubricQuestion.n,
       text: rubricQuestion.text,
-      required: !OPTIONAL_QUESTION.test(rubricQuestion.text.trim()),
+      required: !rubricQuestion.optional && !OPTIONAL_QUESTION.test(rubricQuestion.text.trim()),
       blocks,
       answerText,
       wordCount: countWords(answerText),
@@ -332,10 +409,18 @@
   }
 
   // hidden = Set of the question numbers whose answer holds hidden text
-  function sectionWarnings(entry, tbl, repeated, rowOf, questions, hidden) {
+  function sectionWarnings(entry, tbl, repeated, matched, questions, hidden) {
     const label = `${entry.item}${entry.strand} Band ${entry.band}`;
     if (!tbl) return [`${label}: table not found in this document`];
+    const { rowOf, byOrder, unknownRows } = matched;
     const warnings = repeated ? [`${label}: this table appears more than once; only the first one was read`] : [];
+    if (byOrder.length) {
+      const many = byOrder.length > 1;
+      warnings.push(`${label}: ${many ? "questions" : "question"} ${byOrder.join(", ")} ${many ? "are" : "is"} worded differently from the current template; matched by position and vetted against the current wording`);
+    }
+    if (unknownRows.length) {
+      warnings.push(`${label}: this table has a question row that the current template does not have; the text under it is read with the answer above it`);
+    }
     questions.forEach((q) => {
       if (!rowOf.has(q.n) && q.required) warnings.push(`${label}: question ${q.n} was not found in the table`);
       else if (!q.answered && q.hasImage) {
@@ -349,9 +434,11 @@
   // → { section, nodes: [[blockKey, <w:p>]], answerCells: [["<id>/q<n>", <w:tc>[]]], warnings }
   function buildSection(entry, tbl, repeated) {
     const rows = tbl ? bandRows(tbl) : [];
-    const rowOf = matchQuestionRows(rows, entry.questions);
-    const cells = answerCellsByQuestion(rows, rowOf);
-    const built = entry.questions.map((q) => {
+    const asked = questionsOf(entry, rows);
+    const matched = matchQuestionRows(rows, asked);
+    const rowOf = matched.rowOf;
+    const cells = answerCellsByQuestion(rows, rowOf, matched.unknownRows);
+    const built = asked.map((q) => {
       const typed = rowOf.has(q.n) ? typedUnderQuestion(rows[rowOf.get(q.n)], q) : [];
       return buildQuestion(entry.id, q, typed, cells.get(q.n) || []);
     });
@@ -364,8 +451,8 @@
         found: Boolean(tbl), inScope, questions, status: sectionStatus(Boolean(tbl), questions)
       },
       nodes: built.flatMap((b) => b.nodes),
-      answerCells: entry.questions.map((q) => [`${entry.id}/q${q.n}`, cells.get(q.n) || []]),
-      warnings: inScope ? sectionWarnings(entry, tbl, repeated, rowOf, questions, hidden) : [] // Bands 4–5 are not vetted
+      answerCells: asked.map((q) => [`${entry.id}/q${q.n}`, cells.get(q.n) || []]),
+      warnings: inScope ? sectionWarnings(entry, tbl, repeated, matched, questions, hidden) : [] // Bands 4–5 are not vetted
     };
   }
 

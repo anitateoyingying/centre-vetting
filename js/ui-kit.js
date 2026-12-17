@@ -60,6 +60,8 @@
     partly: { label: "Partly meets", short: "Partly", icon: "bars2" },
     not_yet: { label: "Not yet", icon: "bars1" },
   };
+  // Per answer: the three verdicts, plus "not vetted" for an answer the AI's reply did not cover.
+  SA.ANSWER_VERDICT = { ...SA.VERDICT, not_vetted: { label: "Not vetted", icon: "alert" } };
   SA.CATEGORY = {
     relevance: { label: "Relevance", icon: "target" },
     evidence: { label: "Evidence", icon: "search" },
@@ -79,6 +81,11 @@
   SA.verdictChip = (verdict, compact) => {
     const def = SA.VERDICT[verdict];
     return chip(`verdict v-${verdict}`, compact ? { ...def, label: `AI: ${def.short || def.label}` } : def);
+  };
+  /** @param {boolean} [edited] the specialist set this verdict herself, so it is not labelled as the AI's */
+  SA.answerChip = (verdict, edited) => {
+    const def = SA.ANSWER_VERDICT[verdict];
+    return chip(`verdict v-${verdict}`, { ...def, label: edited ? def.label : `AI: ${def.label}` });
   };
   SA.categoryChip = (category) => chip(`cat-${category}`, SA.CATEGORY[category] || SA.CATEGORY.clarity);
 
@@ -106,6 +113,13 @@
     if (!rated.length) return "";
     return `AI vetting found gaps in Band 1 for ${rated.length} ${rated.length === 1 ? "strand" : "strands"}: ${rated.join(", ")}.`;
   };
+
+  /**
+   * The AI's verdict and note for one answer, or null when the band has not been vetted or the question was blank.
+   * @returns {{q: number, verdict: string, note: string} | null}
+   */
+  SA.answerResult = (results, sectionId, q) =>
+    ((results[sectionId] || {}).answers || []).find((answer) => answer.q === q) || null;
 
   SA.countWords = (text) => (String(text).trim().match(/\S+/g) || []).length;
 })();

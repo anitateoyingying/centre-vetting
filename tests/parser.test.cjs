@@ -510,6 +510,101 @@ test("a band table split in two keeps the questions after the split", { skip: NO
   assert.deepStrictEqual(result.report.warnings, []);
 });
 
+// An earlier version of the template: each band table opens with an empty row, the questions are not numbered and
+// are worded differently, and a "Strength or Area for Growth" row follows "Additional information".
+function shadedRowAfter(doc, table, like, text, answer) {
+  const questionTr = like.cloneNode(true);
+  setCell(doc, kids(questionTr, "w:tc")[0], para(text));
+  const answerTr = fragment(doc, `<w:tr><w:tc>${answer ? para(answer) : "<w:p/>"}</w:tc></w:tr>`)[0];
+  table.appendChild(questionTr);
+  table.appendChild(answerTr);
+}
+
+test("an earlier template version is read: empty first row, reworded questions, strength row", { skip: NO_TEMPLATE }, async () => {
+  const docx = await openTemplate();
+  const { doc } = docx;
+  const table = bandTable(doc, "1.1A Band 1");
+  const reword = (n, text) => setCell(doc, kids(questionRow(table, n), "w:tc")[0], para(text));
+  reword(1, "Tell us about the VMCV of the preschool.");
+  reword(2, "In what ways was the VMCV made known to stakeholders? (When and how?)");
+  reword(3, "In what ways did leaders win staff over to the VMCV?");
+  [1, 2, 3].forEach((n) => setCell(doc, answerCell(table, n), para(`Answer number ${n}.`)));
+  shadedRowAfter(doc, table, questionRow(table, 1), "You may indicate if this strand is a Strength or an Area for Growth and the reason (s).", "Strength: every teacher can state the vision.");
+  table.insertBefore(fragment(doc, "<w:tr><w:tc><w:p/></w:tc></w:tr>")[0], kids(table, "w:tr")[0]);
+  // Band 2 keeps the current wording but gains a question row the current template does not have
+  const b2 = Array.from(doc.getElementsByTagName("w:tbl")).find((tbl) => textOf(kids(tbl, "w:tr")[0]).trim() === "1.1A Band 2");
+  setCell(doc, answerCell(b2, 1), para("The long-term goals were set in January."));
+  shadedRowAfter(doc, b2, questionRow(b2, 1), "A question from another version of the form?", "");
+
+  const result = await parseInPage(await toBase64(docx), "earlier-version.docx");
+  assertWellFormed(result);
+  const b1 = section(result, "1.1A-B1");
+  assert.deepStrictEqual(b1.questions.map((q) => [q.n, q.required, q.answerText]), [
+    [1, true, "Answer number 1."], [2, true, "Answer number 2."], [3, true, "Answer number 3."], [4, false, ""],
+    [5, false, "Strength: every teacher can state the vision."],
+  ]);
+  assert.strictEqual(b1.status, "complete");
+  assert.match(b1.questions[4].text, /Strength or an Area for Growth/);
+  assert.strictEqual(result.answerCellCounts["1.1A-B1/q5"], 1);
+  assert.strictEqual(question(result, "1.1A-B2", 1).answerText, "The long-term goals were set in January.");
+  const last = section(result, "1.1A-B2").questions.at(-1);
+  assert.deepStrictEqual([last.required, last.answerText], [false, ""], "the unknown question's wording is not read as an answer");
+  assert.deepStrictEqual(result.report.warnings, [
+    "1.1A Band 1: questions 1, 2, 3 are worded differently from the current template; matched by position and vetted against the current wording",
+    "1.1A Band 2: this table has a question row that the current template does not have; the text under it is read with the answer above it",
+  ]);
+  // every other band is untouched: no strength question is added where the table has no such row
+  assert.ok(result.report.sections.filter((s) => s.id !== "1.1A-B1").every((s) => !s.questions.some((q) => /Strength/.test(q.text))));
+});
+
+// What a centre does when it highlights an answer with cell shading (not the template's grey).
+function shadeCell(doc, tc, fill) {
+  const tcPr = kids(tc, "w:tcPr")[0] || tc.insertBefore(fragment(doc, "<w:tcPr/>")[0], tc.firstChild);
+  kids(tcPr, "w:shd").forEach((shd) => tcPr.removeChild(shd));
+  tcPr.appendChild(fragment(doc, `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>`)[0]);
+}
+
+test("an answer cell the centre shaded is still read as the answer", { skip: NO_TEMPLATE }, async () => {
+  const docx = await openTemplate();
+  const { doc } = docx;
+  const table = bandTable(doc, "1.1A Band 1");
+  [1, 2, 3].forEach((n) => setCell(doc, answerCell(table, n), para(`Answer number ${n}.`)));
+  shadeCell(doc, answerCell(table, 1), "FFFF00");
+  shadeCell(doc, answerCell(table, 3), "ffff00");
+
+  const result = await parseInPage(await toBase64(docx), "shaded-answer.docx");
+  assertWellFormed(result);
+  assert.deepStrictEqual(section(result, "1.1A-B1").questions.map((q) => [q.n, q.answered, q.answerText]), [
+    [1, true, "Answer number 1."], [2, true, "Answer number 2."], [3, true, "Answer number 3."], [4, false, ""],
+  ]);
+  assert.strictEqual(section(result, "1.1A-B1").status, "complete");
+  assert.strictEqual(result.answerCellCounts["1.1A-B1/q1"], 1);
+  assert.deepStrictEqual(result.report.warnings, []);
+});
+
+test("an earlier template version: a shaded answer row is not taken for a question row", { skip: NO_TEMPLATE }, async () => {
+  const docx = await openTemplate();
+  const { doc } = docx;
+  const table = bandTable(doc, "1.1A Band 1");
+  const reword = (n, text) => setCell(doc, kids(questionRow(table, n), "w:tc")[0], para(text));
+  reword(1, "Tell us about the VMCV of the preschool.");
+  reword(2, "In what ways was the VMCV made known to stakeholders? (When and how?)");
+  reword(3, "In what ways did leaders win staff over to the VMCV?");
+  [1, 2, 3].forEach((n) => setCell(doc, answerCell(table, n), para(`Answer number ${n}.`)));
+  // shaded answers before, between and after the reworded questions: none may take a question's place
+  [1, 2, 3].forEach((n) => shadeCell(doc, answerCell(table, n), "FFFF00"));
+  table.insertBefore(fragment(doc, "<w:tr><w:tc><w:p/></w:tc></w:tr>")[0], kids(table, "w:tr")[0]);
+
+  const result = await parseInPage(await toBase64(docx), "earlier-version-shaded.docx");
+  assertWellFormed(result);
+  assert.deepStrictEqual(section(result, "1.1A-B1").questions.map((q) => [q.n, q.answered, q.answerText]), [
+    [1, true, "Answer number 1."], [2, true, "Answer number 2."], [3, true, "Answer number 3."], [4, false, ""],
+  ]);
+  assert.deepStrictEqual(result.report.warnings, [
+    "1.1A Band 1: questions 1, 2, 3 are worded differently from the current template; matched by position and vetted against the current wording",
+  ]);
+});
+
 test("a main part that is not named word/document.xml is found through the package relationships", { skip: NO_TEMPLATE }, async () => {
   for (const target of ["word/document2.xml", "/word/document2.xml"]) {
     const docx = await openTemplate();

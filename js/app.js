@@ -16,6 +16,7 @@
   const LIMITS = { requestChars: 60000, blockChars: 4000, blocksPerQuestion: 60 }; // server input limits
   const AI_CATEGORIES = ["relevance", "evidence", "clarity", "language"];
   const VERDICTS = ["meets", "partly", "not_yet"];
+  const NOT_VETTED = "Not vetted: the AI's reply did not cover this answer. Vet this strand again, or vet this answer yourself.";
   const ERROR_SHOW_MS = 10000;
   const FINISHED = ["done", "skipped"];
   const SENT_KINDS = ["cell", "li"]; // the AI is told which paragraphs are table cells or bullets
@@ -23,7 +24,7 @@
   const DROP_TITLE_LOADED = "Drop another report (.docx) here or click to browse";
 
   // ===== state =====
-  // comments: Comment[] (see CONTRACT section 3); results: sectionId -> {verdict, summary};
+  // comments: Comment[] (see CONTRACT section 3); results: sectionId -> {verdict, summary, answers: [{q, verdict, note}]};
   // vet: strandKey -> {status: "waiting"|"running"|"done"|"failed"|"skipped", error, trimmed}
   function freshState() {
     return {
@@ -56,6 +57,16 @@
     setResult(sectionId, changes) {
       state.results = { ...state.results, [sectionId]: { ...state.results[sectionId], ...changes } };
       state.dirty = true;
+    },
+    /**
+     * The specialist's own verdict on one answer, in place of the AI's (null = no verdict). The AI's note belonged
+     * to the AI's verdict, so it is dropped; `edited` marks the entry as the specialist's from then on.
+     */
+    setAnswerVerdict(sectionId, q, verdict) {
+      const result = state.results[sectionId];
+      if (!result || !Array.isArray(result.answers)) return;
+      const answers = result.answers.map((answer) => (answer.q === q ? { q, verdict, note: "", edited: true } : answer));
+      this.setResult(sectionId, { answers });
     },
   };
 
@@ -360,6 +371,19 @@
     });
   }
 
+  // One entry for every answered question of the band, whatever the server sent: an answer with no usable verdict
+  // (a part cut off for length, an older server) is listed as not vetted, never left out.
+  function answerResults(section, raw) {
+    const given = Array.isArray(raw) ? raw.filter((a) => a && typeof a === "object") : [];
+    return section.questions.filter((q) => q.answered && q.blocks.length).map((q) => {
+      const answer = given.find((a) => a.q === q.n);
+      const known = answer && [...VERDICTS, "not_vetted"].includes(answer.verdict);
+      return known
+        ? { q: q.n, verdict: answer.verdict, note: typeof answer.note === "string" ? answer.note.trim() : "" }
+        : { q: q.n, verdict: "not_vetted", note: NOT_VETTED };
+    });
+  }
+
   // Replaces the AI comments of this strand only; specialist and check comments are untouched.
   function applyVetResult(strandKey, results) {
     const sections = new Map(SA.sectionsOf(strandKey).map((s) => [s.id, s]));
@@ -374,6 +398,7 @@
       ...Object.fromEntries(usable.map((r) => [r.id, {
         verdict: VERDICTS.includes(r.verdict) ? r.verdict : null,
         summary: typeof r.summary === "string" ? r.summary.trim() : "",
+        answers: answerResults(sections.get(r.id), r.answers),
       }])),
     };
     state.dirty = true;

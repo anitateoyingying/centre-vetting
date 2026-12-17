@@ -65,12 +65,20 @@ function mockComments(question) {
   ];
 }
 
+// The server gives a verdict for every answer sent. This mock leaves out every question after the second, as a
+// server from before that rule would: the app itself must then list those answers as not vetted.
+function mockAnswers(section) {
+  const known = { 1: { verdict: "partly", note: "Mock note: add who did this." }, 2: { verdict: "meets", note: "Meets the indicator. Mock reason." } };
+  return section.questions.filter((q) => known[q.n]).map((q) => ({ q: q.n, ...known[q.n] }));
+}
+
 function vetResponse(body, opts) {
   const verdicts = opts.verdicts || { 1: "meets", 2: "partly", 3: "not_yet" };
   return {
     model: "mock", fallbacksUsed: [],
     sections: body.sections.map((section) => ({
       id: section.id, verdict: verdicts[section.id.slice(-1)], summary: `Mock summary for ${section.id}.`,
+      answers: mockAnswers(section),
       comments: section.questions.flatMap(mockComments),
     })),
   };
@@ -350,6 +358,22 @@ test("vetting: progress, a failed strand with Retry, verdicts and confetti", { s
     "the second chip is named as the AI's verdict, also for screen readers");
   assert.ok(await state(page, (s) => s.comments.some((c) => c.source === "ai")));
   assert.match(await page.textContent("#band-1\\.1A-B1 .band-summary"), /Mock summary for 1\.1A-B1/);
+  // every answered question shows the AI's verdict on it; an answer the reply did not cover is marked, not skipped
+  const verdictRows = await page.locator("#band-1\\.1A-B1 .qa").evaluateAll((rows) => rows.map((row) => {
+    const verdict = row.querySelector(".answer-verdict");
+    return [row.dataset.q, verdict ? `${verdict.querySelector(".chip").textContent.trim()} | ${verdict.querySelector(".answer-note").textContent}` : null];
+  }));
+  assert.deepEqual(verdictRows.slice(0, 3), [
+    ["1", "AI: Partly meets | Mock note: add who did this."],
+    ["2", "AI: Meets | Meets the indicator. Mock reason."],
+    ["3", "AI: Not vetted | Not vetted: the AI's reply did not cover this answer. Vet this strand again, or vet this answer yourself."],
+  ]);
+  const blankQuestions = await state(page, (s) => s.report.sections.find((sec) => sec.id === "1.1A-B1").questions.filter((q) => !q.answered).map((q) => String(q.n)));
+  assert.ok(verdictRows.every(([q, verdict]) => (verdict === null) === blankQuestions.includes(q)), "a blank question has no verdict, an answered one always has");
+  const answeredCount = await state(page, (s) => s.report.sections.filter((sec) => sec.inScope).flatMap((sec) => sec.questions).filter((q) => q.answered).length);
+  const verdictCount = await state(page, (s) => Object.values(s.results).flatMap((r) => r.answers).length);
+  assert.equal(verdictCount, answeredCount, "one verdict per answered Band 1 to 3 question");
+  assert.match(await page.textContent("#report-card"), /answers were not vetted \(marked in the review below\)/);
   assert.ok(await page.evaluate(() => { const e = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; }),
     "leaving the page asks first once there are vetting comments");
   assert.deepEqual(errors, []);
@@ -504,6 +528,9 @@ test("exports: both downloads are real .docx files with the right names", { skip
   assert.match(text, /Band 1 of items 1\.1 to 4\.1 \(all ten strands\) must be complete for Certification level/);
   assert.match(text, /Mock summary for 1\.1A-B1\./);
   assert.match(text, /Question 1 · (Evidence|Language)/);
+  assert.match(text, /Question 1, AI verdict: Partly meets\. Mock note: add who did this\./);
+  assert.match(text, /Question 2, AI verdict: Meets the indicator\. Mock reason\./);
+  assert.match(text, /Question 3, AI verdict: Not vetted: the AI(&apos;|')s reply did not cover this answer\./);
   assert.match(text, /4\.1B/);
   fs.rmSync(dir, { recursive: true, force: true });
 
@@ -806,7 +833,9 @@ test("Band 1 call-out: complete means answered; the AI's verdict is stated besid
   await page.fill('[data-fid="summary-1.1A-B3"]', "");
   assert.equal(await page.locator("#band-1\\.1A-B3 .band-head .chip.verdict").count(), 0);
   assert.equal(await page.locator('.band-chip[data-section="1.1A-B3"] .chip.verdict').count(), 0);
-  assert.deepEqual(await state(page, (s) => [s.results["1.1A-B1"], s.results["1.1A-B2"], s.results["1.1A-B3"], s.dirty]), [
+  const shown = ({ verdict, summary }) => ({ verdict, summary });
+  assert.deepEqual(await state(page, (s) => [s.results["1.1A-B1"], s.results["1.1A-B2"], s.results["1.1A-B3"], s.dirty])
+    .then(([a, b, c, dirty]) => [shown(a), shown(b), shown(c), dirty]), [
     { verdict: "meets", summary: "Mock summary for 1.1A-B1." }, { verdict: "partly", summary: "Rewritten by the specialist." }, { verdict: null, summary: "" }, true,
   ]);
 
@@ -815,6 +844,64 @@ test("Band 1 call-out: complete means answered; the AI's verdict is stated besid
   assert.ok(lines.includes("Band 3: Complete"), "a cleared verdict prints nothing");
   assert.ok(lines.includes("Band 3: Complete, not vetted"), "a band that was not vetted still says so");
   assert.ok(!lines.some((line) => /Mock summary for 1\.1A-B[23]|AI vetting rates/.test(line)));
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("the AI's verdict on an answer can be changed or cleared, and the summary prints only what remains", { skip }, async () => {
+  const { page, context, errors } = await newPage();
+  await unlock(page);
+  await loadSample(page);
+  await page.evaluate(() => window.SAApp.runVetting(["1.1A"]));
+  const AI_Q1 = "Question 1, AI verdict: Partly meets. Mock note: add who did this.";
+  const AI_Q2 = "Question 2, AI verdict: Meets the indicator. Mock reason.";
+  const count = (lines, wanted) => lines.filter((line) => line === wanted).length;
+  async function summaryParagraphs() {
+    const [file] = await Promise.all([page.waitForEvent("download"), page.click("#download-summary")]);
+    const zip = await JSZip.loadAsync(fs.readFileSync(await file.path()));
+    return paragraphsOf(await zip.file("word/document.xml").async("string"));
+  }
+  const has = (id, q) => page.evaluate((args) => window.SAApp.state.results[args.id].answers.some((a) => a.q === args.q), { id, q });
+  const [q1, q2] = [[], []];
+  for (const id of ["1.1A-B1", "1.1A-B2", "1.1A-B3"]) {
+    q1.push(await has(id, 1));
+    q2.push(await has(id, 2));
+  }
+  assert.ok(q1.every(Boolean) && q2[0], "the sample answers question 1 of every 1.1A band and question 2 of Band 1");
+  let lines = await summaryParagraphs();
+  assert.equal(count(lines, AI_Q1), 3);
+  assert.equal(count(lines, AI_Q2), q2.filter(Boolean).length);
+
+  // Band 1: she changes the verdict on question 1 and clears the one on question 2
+  await page.evaluate(() => { window.before = window.SAApp.state.results["1.1A-B1"].answers; });
+  const row = (n) => page.locator(`#band-1\\.1A-B1 .qa[data-q="${n}"] .answer-verdict`);
+  await page.focus('[data-fid="answer-verdict-1.1A-B1-q1"]');
+  await page.selectOption('[data-fid="answer-verdict-1.1A-B1-q1"]', "meets");
+  assert.equal(await activeFid(page), "answer-verdict-1.1A-B1-q1", "focus stays on the control after the change");
+  assert.equal((await row(1).locator(".chip").textContent()).trim(), "Meets", "her own verdict is not labelled as the AI's");
+  assert.doesNotMatch(await row(1).textContent(), /Mock note/);
+  await page.selectOption('[data-fid="answer-verdict-1.1A-B1-q2"]', "");
+  assert.equal(await row(2).locator(".chip").count(), 0);
+  assert.deepEqual(await page.evaluate(() => {
+    const now = window.SAApp.state.results["1.1A-B1"].answers;
+    return [now !== window.before, window.before.slice(0, 2).map((a) => a.verdict), now.slice(0, 2).map((a) => [a.verdict, a.note, a.edited])];
+  }), [true, ["partly", "meets"], [["meets", "", true], [null, "", true]]], "the earlier answers are replaced, not changed in place");
+  // Band 2: an open comment on question 1 says the same as the AI's note, so the note is not printed twice
+  await page.evaluate(() => {
+    const SA = window.SAApp;
+    const comment = SA.state.comments.find((c) => c.sectionId === "1.1A-B2" && c.q === 1 && c.source === "ai");
+    SA.actions.patch(comment.id, { comment: "Mock note: add who did this." });
+  });
+  // Band 3: she clears the band's verdict, so the AI's lines on its answers go too
+  await page.selectOption('[data-fid="verdict-1.1A-B3"]', "");
+
+  lines = await summaryParagraphs();
+  assert.equal(count(lines, "Question 1, verdict: Meets."), 1);
+  assert.equal(count(lines, "Question 1, AI verdict: Partly meets."), 1);
+  assert.equal(count(lines, AI_Q1), 0);
+  assert.equal(count(lines, AI_Q2), q2[1] ? 1 : 0, "only Band 2 still prints the AI's verdict on question 2");
+  assert.equal(count(lines, "Mock note: add who did this."), 1, "the comment itself is still printed");
+  assert.ok(!lines.some((line) => /^Question \d+: /.test(line)), "no verdict line is left unlabelled");
   assert.deepEqual(errors, []);
   await context.close();
 });

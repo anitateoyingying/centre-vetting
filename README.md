@@ -5,8 +5,10 @@ template, `.docx`) and the page:
 
 1. checks that items 1.1 to 4.1 are complete (Band 1 of all ten strands is needed for Certification level; centres
    are expected to complete up to Band 3),
-2. vets the answers in Bands 1 to 3 with AI and shows each comment beside the highlighted words,
-3. lets the specialist edit, dismiss and add comments, and
+2. vets the answers in Bands 1 to 3 with AI and shows each comment beside the highlighted words; every answered
+   question gets a verdict of its own (meets, partly meets, not yet), with a comment or a "Meets the indicator"
+   note, and an answer the AI's reply left out is marked "Not vetted" instead of being skipped,
+3. lets the specialist edit, dismiss and add comments, and change or clear the AI's verdict on a band or an answer, and
 4. gives back the same `.docx` with real Word comments on the highlighted words, plus a short vetting summary.
 
 Bands 4 and 5 and items 4.2 onwards are shown as filled or not filled and are never vetted.

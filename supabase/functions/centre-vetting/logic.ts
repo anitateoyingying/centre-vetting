@@ -16,8 +16,12 @@ export interface BandGuidance {
   examples?: string[];
   byQuestion?: Record<string, string[]>;
 }
+// rules = "when the centre writes X, ask Y"; exemplars = comments in the specialist's own register (paraphrased).
 export interface Guidance {
-  general: { requirement: string; principles: string[]; writing: string[]; commentStyle: string[] };
+  general: {
+    requirement: string; principles: string[]; writing: string[]; commentStyle: string[];
+    rules?: string[]; exemplars?: string[];
+  };
   bands: Record<string, BandGuidance>;
 }
 
@@ -25,20 +29,32 @@ export const VERDICTS = ["meets", "partly", "not_yet"] as const;
 export const CATEGORIES = ["relevance", "evidence", "clarity", "language"] as const;
 export type Verdict = (typeof VERDICTS)[number];
 export type Category = (typeof CATEGORIES)[number];
+// "not_vetted" is never the model's word: it is what an answer gets when the reply said nothing about it.
+export type AnswerVerdict = Verdict | "not_vetted";
 
 export interface VetComment { q: number; blockKey: string; quote: string; category: Category; comment: string; suggestion: string }
-export interface SectionResult { id: string; verdict: Verdict; summary: string; comments: VetComment[] }
+// One per answered question sent: every answer has a verdict and a one-line note, whether or not it has comments.
+export interface AnswerResult { q: number; verdict: AnswerVerdict; note: string }
+export interface SectionResult { id: string; verdict: Verdict; summary: string; answers: AnswerResult[]; comments: VetComment[] }
 export type Validation = { ok: true; strand: string; sections: VetSection[] } | { ok: false; error: string };
 
 export const LIMITS = {
   sections: 3, questions: 8, blocks: 60, keyChars: 80, blockChars: 4000, totalChars: 60000, maxBand: 3, passwordChars: 200,
 };
-const OUT = { quote: 220, comment: 600, suggestion: 400, summary: 600, perQuestion: 4 };
+const OUT = { quote: 220, comment: 600, suggestion: 400, summary: 600, note: 300, perQuestion: 4 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const strandOf = (band: RubricBand): string => band.item + band.strand;
 const isOptional = (text: string): boolean => /^\s*additional information/i.test(text);
+
+// Some versions of the template end a band table with this row. The app sends what the centre wrote there as one
+// more question, numbered after the rubric's last one; it is a self-rating, not a guiding question.
+const STRENGTH_TEXT = "You may indicate if this strand is a Strength or an Area for Growth and the reason (s).";
+type RubricQuestion = RubricBand["questions"][number];
+const strengthNumber = (band: RubricBand): number => Math.max(0, ...band.questions.map((q) => q.n)) + 1;
+const questionsOf = (band: RubricBand): RubricQuestion[] =>
+  [...band.questions, { n: strengthNumber(band), text: STRENGTH_TEXT, hint: "" }];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Password
@@ -96,7 +112,7 @@ function parseBlock(raw: unknown, where: string, seenKeys: Set<string>): Block {
 }
 
 function parseQuestion(raw: unknown, band: RubricBand, seenKeys: Set<string>): VetQuestion {
-  if (!isRecord(raw) || !band.questions.some((q) => q.n === raw.n)) {
+  if (!isRecord(raw) || !questionsOf(band).some((q) => q.n === raw.n)) {
     return fail(`Section ${band.id} has no question ${shown(isRecord(raw) ? raw.n : raw)}.`);
   }
   const where = `Section ${band.id} question ${raw.n}`;
@@ -157,29 +173,35 @@ const INSTRUCTIONS = `You are the programme specialist of a preschool organisati
 WHAT YOU ARE GIVEN
 - For each band: the official quality standard, indicators and guiding questions, and the specialist's vetting guidance for that band. The guidance says what the specialist and ECDA look for and the gaps centres usually leave. Where it differs from your own view, follow the guidance.
 - In the user message: the centre's answers, split into blocks. Each block starts with its key in square brackets.
+- You see only this strand's answers. You are not shown the Preschool Profile, the other strands, the centre's plans or any other document; never state or imply that something does or does not match them.
 - A block marked (table cell) is one cell of a table the centre typed into its answer, read row by row; the first cells are usually the column headings. Treat the cells as one table: do not ask for this content to be put in a table and do not quote a heading cell. Where an answer contains a picture you cannot see (often a screenshot of a plan or form), do not say that the document is missing; if the text alone does not answer the question, ask the centre to state the key points in words as well.
 
 HOW TO VET EACH ANSWER, in this order
-1. Relevance: does the answer address what this indicator and guiding question ask? These items are about the leaders' and the preschool's own practice: what was done, how, when and by whom. An answer that describes something else is a relevance gap however well it is written, for example what teachers or children do when the question asks what leaders did.
-2. Evidence: is each claim backed by the what, how, when and who, a concrete example, or a named document such as meeting minutes or a planning template?
-3. Clarity: is anything too vague for a reader to tell what actually happens ("regularly", "various strategies", "where necessary")?
-4. Language: grammar errors, wordy sentences, and content repeated within or across answers.
-If an answer misses the point of the question, say so in one relevance comment and do not spend comments on its language.
-Judge each band against its own standard and indicators only. Do not ask a Band 1 answer for Band 2 or Band 3 practice.
+1. Relevance: does the answer address what this indicator and guiding question ask? Check every part of a question that has two or more parts, each prompt in its brackets (what, when, how, who), each group or level it names, and the indicator's key word in full ("holistic" is more than one area of development). These items are about the leaders' and the preschool's own practice: what was done, how, when and by whom. An answer that describes something else is a relevance gap however well it is written, for example what teachers or children do when the question asks what leaders did, a list of what was offered when the question asks how it was done, or content that belongs under the next question.
+2. Evidence: is each claim backed by the what, how, when and who, a dated example from the year of appraisal, or a named document such as meeting minutes or a planning template? A platform or frequency named with nothing on what was said or done there is an evidence gap.
+3. Clarity: is anything too vague for a reader to tell what actually happens ("regularly", "various strategies", "where necessary")? Also a term, acronym or group that is not explained, one role or meeting called by different names, and a statement that does not agree with another answer of this strand.
+4. Language: grammar errors, the wrong tense for what was done in the year of appraisal, wordy sentences, and content repeated within or across answers.
+If an answer misses the point of the question, say so in ONE relevance comment on its opening words (what the question is looking for and what to detail) and do not spend comments on its language.
+WHAT DECIDES THE VERDICT, AND WHAT IS ONLY A PROMPT
+- Required points: what the indicator, the guiding question and the prompts in its brackets ask for. The "Focus", "Look for" and "Common gaps" lines of the guidance explain these. Only a required point that is missing, thin or unclear makes an answer "partly" or "not_yet".
+- Prompts: the "For Q" lines and the "When the centre writes this" lines are things the specialist raises WHEN the situation they describe is present in the answer. They are not a checklist. A line that does not apply to what the centre wrote is not a gap, and an answer is never marked down for leaving out something only such a line mentions.
+Judge each band against its own standard and indicators only. Do not ask a Band 1 answer for Band 2 or Band 3 practice. Never comment on which band an answer belongs in, on a rating or score, or on the length of an answer.
 
 WHAT TO RETURN
 JSON only, no markdown, in exactly this shape:
-{"sections":[{"id":"<band id>","checks":[{"q":1,"asked":"...","given":"...","gaps":"..."}],"verdict":"partly","summary":"...","comments":[{"q":1,"blockKey":"<block key>","quote":"<exact words from that block>","category":"evidence","comment":"...","suggestion":"..."}]}]}
+{"sections":[{"id":"<band id>","checks":[{"q":1,"asked":"...","given":"...","gaps":"...","verdict":"partly","note":"..."}],"verdict":"partly","summary":"...","comments":[{"q":1,"blockKey":"<block key>","quote":"<exact words from that block>","category":"evidence","comment":"...","suggestion":"..."}]}]}
 One section per band, in the order given, with the band ids copied exactly.
-- checks: your working, written before the verdict. One entry for EVERY answered question of the band, in order. asked = what the guiding question and its indicator require, point by point, in a few words. given = what the answer actually provides. gaps = each required point (from the indicator, the question and the guidance for that question) that the answer does not give, and any part that is vague, wordy, repeated or grammatically wrong; "" only when there is truly nothing to fix. Go through the "Look for", "Common gaps" and "For Q" lines of the guidance one by one when you fill this in.
+- checks: your working, written before the band's verdict. One entry for EVERY answered question of the band, in order, the optional ones included: no answer may be skipped. asked = what the guiding question and its indicator require, point by point, in a few words. given = what the answer actually provides. gaps = each required point (as defined above) that the answer does not give, and any part that is vague, wordy, repeated or grammatically wrong; "" when there is nothing the centre must fix. Read the guidance for the question before you fill this in, and list only what applies to this answer.
+  - verdict (of this one answer): "meets" = every part of the question is answered, with enough of the who, when and how and an example or named document for a reader to verify it; gaps is "". "partly" = on topic, but something the question or indicator requires is missing, thin or unclear. "not_yet" = it does not answer what the question asks.
+  - note: one plain sentence to the centre, 25 words at most. For "meets": what the answer gives that satisfies the question. Otherwise: the main thing to fix.
 - verdict: "meets" = the answers address every indicator of the band with enough detail to be verified. "partly" = on topic, but at least one indicator is thin or only partly addressed. "not_yet" = the answers mostly do not address the indicators. A band with a required question left unanswered cannot be "meets".
 - summary: 1 to 3 sentences for the specialist on how the band stands against its indicators and the main gaps. Plain statements, no praise; it may be sent to the centre.
-- comments: the changes the centre needs to make. Use [] when the answers are adequate.
+- comments: the changes the centre needs to make. Use [] only when every answer of the band meets and needs no reminder.
   - q: number of the guiding question the quoted block belongs to.
   - blockKey: key of the block the quote was copied from.
   - quote: the words to highlight (rules below).
   - category: "relevance", "evidence", "clarity" or "language", as defined above.
-  - comment: 1 to 3 sentences, 60 words at most. Lead with what is missing or wrong against the indicator or guiding question, then say what to add, change or cut. Mention what the quoted words already cover only when the centre needs it to see the gap. Do not restate the quote, the question or the indicator. Use the centre's own terms (its programme names, platforms and job titles).
+  - comment: 1 to 3 sentences, usually 10 to 40 words; up to about 80 only when the whole answer, or a whole part of the question, misses and you give an "(e.g. ...)" list. Lead with what is missing or unclear against the indicator or guiding question, then say what to add, change or cut. Mention what the quoted words already cover only when the centre needs it to see the gap. Do not copy out the whole question or indicator. Name its focus in one clause when the answer is off target, and quote back in single quotes only the vague phrase you are asking the centre to make specific. Use the centre's own terms (its programme names, platforms and job titles).
   - suggestion: only for language and clarity comments where you can give the corrected or tightened wording of the quoted words, using nothing but facts the centre has written. For relevance and evidence gaps use "": the comment already says what to add, and only the centre knows the facts. Never write placeholders such as "[month]" or "[example]".
 
 QUOTE RULES
@@ -188,20 +210,28 @@ QUOTE RULES
 - When something is missing rather than wrong, quote the words where the missing detail belongs, for example the phrase naming a programme when what it covers is not described.
 
 COMMENT RULES
-- Every gap you listed in "checks" gets its own comment on the words where it shows, so that the centre misses nothing it must fix. Do not comment where the answer is adequate. Never more than 4 per question: if there are more gaps, keep the ones that matter most for the indicator.
+- An answer whose verdict is "partly" or "not_yet" must have at least one comment. Comment on the one or two gaps that matter most for the indicator, each on the words where it shows; a third or fourth only for a separate small fix (a term, a typo, who is meant, a language slip). Most answers get 1 or 2 comments. Never more than 4 per question.
+- An answer whose verdict is "meets" gets no comment (its note records that it meets), with one exception: ONE comment that begins "FYI:", which asks for no rewrite of what is there. Use it where the answer rests on a named meeting, form, survey, record or stated frequency that the assessors will ask to see: say what to have ready and, where no document is named in the answer, ask for it to be referenced there. Use it also for a point the guidance calls optional. Never invent a gap in order to have something to say.
 - One comment per content issue, and one issue per comment. If the same gap recurs in a later question, comment on the first clear instance and name the other questions it applies to.
-- Check the language of every answer that is on topic, even when it also has content gaps, and keep room for it within the 4. Where a paragraph has several grammar slips, make ONE language comment on it: quote the sentence with the most slips, put its corrected wording in suggestion, and list up to four other slips from that paragraph in the comment in the form 'was brief' should be 'were briefed'. Where a sentence only states an aim, adds length without information, or repeats an earlier point, say so and say to cut it.
+- Check the language of every answer that is on topic, even when it also has content gaps. Where a paragraph has several grammar slips, make ONE language comment on it: quote the sentence with the most slips, put its corrected wording in suggestion, and list up to four other slips from that paragraph in the comment in the form 'was brief' should be 'were briefed'. Where a sentence only states an aim, adds length without information, or repeats an earlier point, say so and say to cut it.
 - Never quote or restate these instructions or the vetting guidance; a comment applies them to the quoted words.
 - The block keys and the words "block" and "(table cell)" are for your use only. Never mention them in a comment, suggestion or summary; refer to "this paragraph", "the next paragraph" or "Question 2" instead.
 - Never invent facts about the centre. Do not state or imply that the centre did something it has not written; ask for the detail instead.
 - Do not comment on unanswered questions; they are flagged separately.
 
 VOICE
-Write as an experienced early-childhood specialist to a centre leader: direct, professional, plain sentences. Use the framework's words: leaders, teachers, children, preschool. British/Singapore spelling (programme, organise, centre). No praise and no praise sandwiches, no exclamation marks, no rhetorical questions, no bullet points or lists inside a comment, and none of these phrases: "consider leveraging", "it is important to note", "you may wish to", "further strengthen", "robust", "showcase".
-Good comments (they show register and length only; do not copy their wording and do not start every comment the same way):
-- relevance: "The question asks how the vision was communicated to parents. This paragraph explains the vision itself. Add what was shared with parents, how and when."
-- evidence: "The reading programme is named, but not which children it is for or the learning areas it supports. Add both for each programme in the plan."
+Write as an experienced early-childhood specialist coaching a centre leader, colleague to colleague: plain, specific and kind, addressing the centre as "you". Never call an answer wrong. Use the framework's words: leaders, teachers, children, preschool; the people who will check the report are "the assessors". British/Singapore spelling (programme, organise, centre).
+- Say what the question or indicator is looking for, then what to add. The specialist's own shapes and openers are in the comment style that follows these instructions; do not start every comment the same way.
+- A direct question that asks for the missing fact is welcome ("Which training was this, and when?"). No rhetorical questions.
+- Where it helps the centre see what kind of detail is wanted, add two to four possibilities in brackets, "(e.g. ..., ...)". They are options to choose from, never statements of what the centre did.
+- A short, specific acknowledgement is allowed only when it leads straight into the gap. No general praise, no praise sandwiches, no exclamation marks, no bullet points inside a comment, and none of these phrases: "consider leveraging", "it is important to note", "you may wish to", "robust".
+Good comments (they show register and length only; do not copy their wording):
+- relevance: "This question asks how the vision was communicated to parents; the paragraph explains the vision itself. What was shared with parents, how and when?"
+- relevance: "The activities are listed clearly; what is not yet shown is your part as a leader. What guidance did the teachers get from you in planning them (e.g. a planning guide, a worked example at the curriculum meeting, feedback on drafts)?"
+- evidence: "Which training was this, and when? Do give the date and what was shared, so that the assessors can match it to your records."
+- evidence: "FYI: have the minutes of these termly meetings on hand for the assessors, and name the document beside this point."
 - clarity: "'From time to time' does not tell the reader when. Give the month or the meeting."
+- clarity: "Is the 'Planning Team' here the same group as the 'Curriculum Committee' in Question 1? Use one name throughout and say who is in it."
 - language: "'The teachers was brief' should read 'The teachers were briefed'. Tense and agreement slip throughout this paragraph; proofread the whole answer."
 - language: "This sentence restates the first paragraph and adds nothing new. Delete it."
 Bad comments (never write like this: praise, filler, and nothing specific about the quoted words):
@@ -223,10 +253,15 @@ function generalBrief(guidance: Guidance): string {
     bullets(g?.principles),
     ...titled("Writing checks:", g?.writing),
     ...titled("Comment style:", g?.commentStyle),
+    ...titled("When the centre writes this, the specialist asks:", g?.rules),
+    ...titled("Comments the specialist has written (paraphrased; match the register and length, never copy the wording):", g?.exemplars),
   ].filter(Boolean).join("\n");
 }
 
-function questionLine(q: RubricBand["questions"][number], sent: boolean): string {
+function questionLine(q: RubricQuestion, sent: boolean, band: RubricBand): string {
+  if (q.n === strengthNumber(band)) {
+    return sent ? `Q${q.n}. ${q.text} - the centre's own rating of this strand, not a guiding question. A claimed Strength must be backed by specific examples or results that the answers above describe, and say how the preschool will sustain or build on it; where an answer above has a gap, the Strength depends on closing it. An honest Area for Growth that says what will be worked on meets: make no comment on it.` : "";
+  }
   if (isOptional(q.text)) {
     return sent ? `Q${q.n}. ${q.text} - optional. If the text here answers one of the guiding questions above (centres sometimes type an answer in the wrong row), vet it against that question and begin the comment with "This belongs under Question n." Otherwise check only that it belongs to this band, does not repeat earlier answers and is clearly written. Do not comment on a filler such as "Nil" or "NA".` : "";
   }
@@ -261,7 +296,7 @@ function bandBrief(band: RubricBand, section: VetSection, guidance: Guidance): s
     "Indicators:",
     ...band.indicators.map((text, i) => `${i + 1}. ${text}`),
     "Guiding questions:",
-    ...band.questions.map((q) => questionLine(q, sent.has(q.n))),
+    ...questionsOf(band).map((q) => questionLine(q, sent.has(q.n), band)),
     ...guidanceBrief(guidance.bands?.[band.id], sent, band.questions.some((q) => isOptional(q.text) && sent.has(q.n))),
   ].filter(Boolean).join("\n");
 }
@@ -334,9 +369,12 @@ export const RESPONSE_SCHEMA = {
             type: "ARRAY",
             items: {
               type: "OBJECT",
-              properties: { q: { type: "INTEGER" }, asked: { type: "STRING" }, given: { type: "STRING" }, gaps: { type: "STRING" } },
-              required: ["q", "asked", "given", "gaps"],
-              propertyOrdering: ["q", "asked", "given", "gaps"],
+              properties: {
+                q: { type: "INTEGER" }, asked: { type: "STRING" }, given: { type: "STRING" }, gaps: { type: "STRING" },
+                verdict: { type: "STRING", enum: [...VERDICTS] }, note: { type: "STRING" },
+              },
+              required: ["q", "asked", "given", "gaps", "verdict", "note"],
+              propertyOrdering: ["q", "asked", "given", "gaps", "verdict", "note"],
             },
           },
           verdict: { type: "STRING", enum: [...VERDICTS] },
@@ -393,10 +431,23 @@ function matchSections(modelJson: unknown, sections: VetSection[]): (Record<stri
   return sections.map((s, i) => raw.find((r) => idOf(r) === s.id) ?? (raw[i] && !wanted.has(idOf(raw[i])) ? raw[i] : undefined));
 }
 
-/** True when the model's reply has a section for every requested section that has answers. */
+// True when the model's section says something about at least one of the questions sent: a "checks" entry or a
+// comment that carries one of their numbers.
+function coversAnAnswer(raw: Record<string, unknown>, section: VetSection): boolean {
+  const sent = new Set(section.questions.map((q) => q.n));
+  const entries = [raw.checks, raw.comments].flatMap((list) => (Array.isArray(list) ? list : [])).filter(isRecord);
+  return entries.some((entry) => sent.has(Number(entry.q)));
+}
+
+/**
+ * True when the model's reply has a section for every requested section that has answers, and each of those
+ * sections covers at least one of its answers. A reply with no working at all counts as a failed reply, so that
+ * the caller moves on to the next model instead of returning every answer as "not vetted".
+ */
 export function isCompleteReview(modelJson: unknown, sections: VetSection[]): boolean {
   const answered = sections.filter((s) => s.questions.length > 0);
-  return answered.length > 0 && matchSections(modelJson, answered).every(Boolean);
+  const matched = matchSections(modelJson, answered);
+  return answered.length > 0 && matched.every((raw, i) => !!raw && coversAnAnswer(raw, answered[i]));
 }
 
 // Collapses whitespace and cuts at a word boundary so the result (with its ellipsis) is at most `max` characters.
@@ -532,25 +583,106 @@ function sanitiseComments(raw: unknown, section: VetSection): VetComment[] {
     });
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Completeness: every answer sent gets a verdict, and a comment or a "meets" note. Nothing is skipped silently.
+
+export const NOTES = {
+  meets: "Meets the indicator.",
+  notVetted: "Not vetted: the AI's reply did not cover this answer. Vet this strand again, or vet this answer yourself.",
+  seeComments: "See the comments on this answer.",
+};
+
+const asVerdict = (v: unknown): Verdict | undefined => VERDICTS.find((known) => known === str(v).trim().toLowerCase());
+
+// The model's working for one question: the last "checks" entry with that number, if any.
+function checkFor(rawChecks: unknown, n: number): Record<string, unknown> | undefined {
+  return (Array.isArray(rawChecks) ? rawChecks : []).filter(isRecord).findLast((check) => Number(check.q) === n);
+}
+
+// What a model writes in "gaps" when it means there are none.
+const NO_GAPS = /^(?:none|nil|n\/?a|-+|no (?:gaps?|issues?|changes?)\b[^.]*|nothing(?: (?:to fix|to add|missing|needed))?)[.!]?$/i;
+const FYI = /^\s*FYI\b/i;
+
+function gapsOf(check: Record<string, unknown> | undefined): string {
+  const gaps = str(check?.gaps).trim();
+  return NO_GAPS.test(gaps) ? "" : gaps;
+}
+
+// The verdict of one answer → { verdict, corrected }. The model's own word is kept, except where it contradicts
+// what it returned: an answer with a gap listed, or with a comment that asks for a change (anything but an "FYI"
+// reminder), does not "meet" (corrected = true), and an answer with no verdict is judged by its gaps and comments.
+function answerVerdict(check: Record<string, unknown> | undefined, comments: VetComment[]): { verdict: AnswerVerdict; corrected: boolean } {
+  const given = check ? asVerdict(check.verdict) : undefined;
+  if (!check && comments.length === 0) return { verdict: "not_vetted", corrected: false };
+  const needsWork = comments.some((c) => !FYI.test(c.comment)) || gapsOf(check) !== "";
+  if (given === "meets" && needsWork) return { verdict: "partly", corrected: true };
+  return { verdict: given ?? (needsWork ? "partly" : "meets"), corrected: false };
+}
+
+// `corrected` = the verdict is not the model's own "meets", so its note (which says why the answer meets) is not
+// reused beside the new verdict.
+function answerNote(verdict: AnswerVerdict, check: Record<string, unknown> | undefined, corrected: boolean): string {
+  if (verdict === "not_vetted") return NOTES.notVetted;
+  const note = corrected ? "" : clip(str(check?.note), OUT.note);
+  if (verdict === "meets") return note && !/^meets\b/i.test(note) ? `${NOTES.meets} ${note}` : note || NOTES.meets;
+  return note || clip(gapsOf(check), OUT.note) || NOTES.seeComments;
+}
+
+// An answer judged "partly" or "not_yet" with no comment of its own gets one made from the model's own note or
+// gaps, on the answer as a whole, so that the centre is told what to fix.
+function commentFromCheck(question: VetQuestion, answer: AnswerResult): VetComment | null {
+  if (answer.verdict === "meets" || answer.verdict === "not_vetted" || answer.note === NOTES.seeComments) return null;
+  return {
+    q: question.n, blockKey: question.blocks[0]?.key ?? "", quote: "",
+    category: answer.verdict === "not_yet" ? "relevance" : "evidence", comment: clip(answer.note, OUT.comment), suggestion: "",
+  };
+}
+
+// One answer → its result and, where it has no comment of its own, the comment made from the model's working.
+// An answer said to fall short with no comment, no note and no gaps gives the centre nothing to act on: it is
+// listed as not vetted, so that the specialist looks at it.
+function sanitiseAnswer(question: VetQuestion, own: VetComment[], check: Record<string, unknown> | undefined): { answer: AnswerResult; made: VetComment | null } {
+  const { verdict, corrected } = answerVerdict(check, own);
+  const judged: AnswerResult = { q: question.n, verdict, note: answerNote(verdict, check, corrected) };
+  const made = own.length === 0 ? commentFromCheck(question, judged) : null;
+  const unexplained = verdict !== "meets" && verdict !== "not_vetted" && own.length === 0 && !made;
+  const answer = unexplained ? { q: question.n, verdict: "not_vetted" as const, note: NOTES.notVetted } : judged;
+  return { answer, made };
+}
+
+function sanitiseAnswers(raw: Record<string, unknown>, section: VetSection): { answers: AnswerResult[]; comments: VetComment[] } {
+  const comments = sanitiseComments(raw.comments, section);
+  const results = section.questions.map((question) =>
+    sanitiseAnswer(question, comments.filter((c) => c.q === question.n), checkFor(raw.checks, question.n)));
+  const added = results.flatMap((result) => (result.made ? [result.made] : []));
+  return { answers: results.map((result) => result.answer), comments: [...comments, ...added] };
+}
+
+const notVetted = (section: VetSection): AnswerResult[] =>
+  section.questions.map((q) => ({ q: q.n, verdict: "not_vetted" as const, note: NOTES.notVetted }));
+
 function sanitiseSection(raw: Record<string, unknown> | undefined, section: VetSection): SectionResult {
   if (section.questions.length === 0) {
-    return { id: section.id, verdict: "not_yet", summary: "No answers were sent for this band.", comments: [] };
+    return { id: section.id, verdict: "not_yet", summary: "No answers were sent for this band.", answers: [], comments: [] };
   }
   if (!raw) {
-    return { id: section.id, verdict: "partly", summary: "The AI did not return a review for this band. Vet it again.", comments: [] };
+    return {
+      id: section.id, verdict: "partly", summary: "The AI did not return a review for this band. Vet it again.",
+      answers: notVetted(section), comments: [],
+    };
   }
-  const verdict = str(raw.verdict).trim().toLowerCase() as Verdict;
   return {
     id: section.id,
-    verdict: VERDICTS.includes(verdict) ? verdict : "partly",
+    verdict: asVerdict(raw.verdict) ?? "partly",
     summary: clip(str(raw.summary), OUT.summary),
-    comments: sanitiseComments(raw.comments, section),
+    ...sanitiseAnswers(raw, section),
   };
 }
 
 /**
  * Turns whatever the model returned into the contract's response sections: exactly one per requested section, in
- * request order, with enums, lengths, the per-question cap and the exact-substring rule for quotes enforced.
+ * request order, with enums, lengths, the per-question cap and the exact-substring rule for quotes enforced, and
+ * with one `answers` entry for every question sent (an answer the reply left out is listed as "not_vetted").
  */
 export function sanitiseResult(modelJson: unknown, sections: VetSection[]): SectionResult[] {
   const matched = matchSections(modelJson, sections);

@@ -294,6 +294,37 @@
     return row;
   }
 
+  // The verdict on one answer goes into the vetting summary like the band's, so the specialist can change or clear it.
+  function answerVerdictControl(section, question, answer) {
+    const select = el("select");
+    select.dataset.fid = `answer-verdict-${section.id}-q${question.n}`;
+    select.setAttribute("aria-label", `Verdict for question ${question.n}: change or clear it`);
+    const choices = [...Object.keys(SA.ANSWER_VERDICT).map((key) => [key, SA.ANSWER_VERDICT[key].label]), ["", "No verdict"]];
+    for (const [value, label] of choices) {
+      const option = el("option", null, label);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = answer.verdict || "";
+    select.addEventListener("change", () => {
+      SA.actions.setAnswerVerdict(section.id, question.n, select.value || null);
+      SA.refresh();
+    });
+    return select;
+  }
+
+  // The AI's verdict on this one answer and its note ("Meets the indicator. ..." where no comment is needed), or
+  // the verdict the specialist put in its place (no "AI:" on the chip, no AI note; none at all when she cleared it).
+  function answerVerdict(section, question) {
+    const answer = SA.answerResult(SA.state.results, section.id, question.n);
+    if (!answer) return null;
+    const row = el("div", `answer-verdict is-${answer.verdict || "cleared"}`);
+    if (answer.verdict) row.append(SA.answerChip(answer.verdict, answer.edited));
+    const note = answer.edited ? (answer.verdict ? "Your verdict." : "Verdict cleared: nothing is printed for this answer.") : answer.note;
+    row.append(el("span", "answer-note", note), answerVerdictControl(section, question, answer));
+    return row;
+  }
+
   // Order of first appearance in the answer, so the cards read top to bottom like the text.
   function inAnswerOrder(question, comments) {
     const blockIndex = new Map(question.blocks.map((b, i) => [b.key, i]));
@@ -318,6 +349,8 @@
     main.append(answerBox(section, question, comments));
     const tags = answerTags(question);
     if (tags) main.append(tags);
+    const verdict = answerVerdict(section, question);
+    if (verdict) main.append(verdict);
 
     const side = el("div", "qa-comments");
     for (const comment of comments) side.append(commentCard(comment, comment.id === opts.focusComment));

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
-  buildPrompt, extractJson, isCompleteReview, LIMITS, passwordOk, RESPONSE_SCHEMA, sanitiseResult, validateVetRequest,
+  buildPrompt, extractJson, isCompleteReview, LIMITS, NOTES, passwordOk, RESPONSE_SCHEMA, sanitiseResult, validateVetRequest,
 } from "../supabase/functions/centre-vetting/logic.ts";
 import { RUBRIC } from "../supabase/functions/centre-vetting/rubric.ts";
 
@@ -33,6 +33,8 @@ const comment = (over) => ({
   comment: "State who carried this out and when.", suggestion: "", ...over,
 });
 const review = (comments, over) => ({ sections: [{ id: "1.2A-B1", verdict: "partly", summary: "Thin on guidance.", comments, ...over }] });
+const check = (q, verdict, note = "", gaps = "") => ({ q, asked: "What the question asks.", given: "What the answer gives.", gaps, verdict, note });
+const answersOf = (model, sections = SECTIONS) => sanitiseResult(model, sections)[0].answers;
 const onlyComment = (raw, sections = SECTIONS) => {
   const [section] = sanitiseResult(review([comment(raw)]), sections);
   assert.equal(section.comments.length, 1);
@@ -141,10 +143,105 @@ test("validateVetRequest rejects a request with no answer text", () => {
 // ---- sanitiseResult --------------------------------------------------------------------------------------------
 
 test("sanitiseResult keeps a well-formed review as it is", () => {
-  assert.deepEqual(sanitiseResult(review([comment()]), SECTIONS), [{
+  const checks = [check(1, "partly", "Add who led the meeting."), check(2, "meets", "The guidance and its timing are both stated.")];
+  assert.deepEqual(sanitiseResult(review([comment()], { checks }), SECTIONS), [{
     id: "1.2A-B1", verdict: "partly", summary: "Thin on guidance.",
+    answers: [
+      { q: 1, verdict: "partly", note: "Add who led the meeting." },
+      { q: 2, verdict: "meets", note: "Meets the indicator. The guidance and its timing are both stated." },
+    ],
     comments: [comment()],
   }]);
+});
+
+// ---- every answer gets a verdict -------------------------------------------------------------------------------
+
+test("an answer the reply says nothing about is listed as not vetted, never skipped", () => {
+  // the model covered question 1 only: question 2 has no check and no comment
+  const answers = answersOf(review([comment()], { checks: [check(1, "partly", "Add who led the meeting.")] }));
+  assert.deepEqual(answers, [
+    { q: 1, verdict: "partly", note: "Add who led the meeting." },
+    { q: 2, verdict: "not_vetted", note: NOTES.notVetted },
+  ]);
+  // a reply with no working at all: an answer with comments is still judged, the other is not vetted
+  assert.deepEqual(answersOf(review([comment()])).map((a) => [a.q, a.verdict, a.note]), [
+    [1, "partly", NOTES.seeComments], [2, "not_vetted", NOTES.notVetted],
+  ]);
+  // judged to fall short with no reason given (no note, no gaps, no comment): nothing for the centre to act on
+  const bare = sanitiseResult(review([], { checks: [check(1, "partly"), check(2, "not_yet", " ", "None.")] }), SECTIONS)[0];
+  assert.deepEqual(bare.answers, [
+    { q: 1, verdict: "not_vetted", note: NOTES.notVetted }, { q: 2, verdict: "not_vetted", note: NOTES.notVetted },
+  ]);
+  assert.deepEqual(bare.comments, []);
+  // a band the model left out altogether: every answer of it is listed
+  const twoBands = [...SECTIONS, { id: "1.2A-B2", questions: [question(1, block("b2", "Band two answer.")), question(2, block("b3", "Another."))] }];
+  const out = sanitiseResult(review([], { checks: [check(1, "meets"), check(2, "meets")] }), twoBands);
+  assert.deepEqual(out[1].answers.map((a) => [a.q, a.verdict]), [[1, "not_vetted"], [2, "not_vetted"]]);
+  assert.deepEqual(sanitiseResult(review([]), [{ id: "1.2A-B1", questions: [] }])[0].answers, []);
+});
+
+test("an answer that meets carries an explicit note and no made-up comment", () => {
+  const out = sanitiseResult(review([], { verdict: "meets", checks: [check(1, "meets", ""), check(2, "MEETS ", "Meets: states what was guided and when.")] }), SECTIONS)[0];
+  assert.deepEqual(out.answers, [
+    { q: 1, verdict: "meets", note: NOTES.meets },
+    { q: 2, verdict: "meets", note: "Meets: states what was guided and when." },
+  ]);
+  assert.deepEqual(out.comments, []);
+  // an "FYI" evidence reminder may sit on an answer that meets
+  const fyi = comment({ comment: "FYI: ensure the minutes of this meeting are ready for the year of appraisal." });
+  assert.deepEqual(answersOf(review([fyi], { checks: [check(1, "meets"), check(2, "meets")] })).map((a) => a.verdict), ["meets", "meets"]);
+});
+
+test("an answer judged partly or not_yet with no comment gets one made from the model's own note", () => {
+  const checks = [check(1, "not_yet", "This describes what teachers do; say what guidance the leaders gave."), check(2, "partly", "", "No example of the guidance; no date.")];
+  const out = sanitiseResult(review([], { checks }), SECTIONS)[0];
+  assert.deepEqual(out.comments, [
+    { q: 1, blockKey: Q1[0].key, quote: "", category: "relevance", comment: "This describes what teachers do; say what guidance the leaders gave.", suggestion: "" },
+    { q: 2, blockKey: Q2[0].key, quote: "", category: "evidence", comment: "No example of the guidance; no date.", suggestion: "" },
+  ]);
+  assert.deepEqual(out.answers.map((a) => a.verdict), ["not_yet", "partly"]);
+  // not when the model did comment on that answer
+  const withOwn = sanitiseResult(review([comment()], { checks }), SECTIONS)[0];
+  assert.deepEqual(withOwn.comments.map((c) => c.q), [1, 2]);
+  assert.equal(withOwn.comments[0].comment, comment().comment);
+});
+
+test("an answer's verdict is corrected where it contradicts the reply", () => {
+  // "meets" beside a relevance comment on the same answer
+  const relevance = comment({ category: "relevance" });
+  assert.deepEqual(answersOf(review([relevance], { checks: [check(1, "meets"), check(2, "meets")] })).map((a) => a.verdict), ["partly", "meets"]);
+  // ... and the note that said why it met is not kept beside the corrected verdict
+  const metNote = "States clearly who led the meeting and when.";
+  assert.deepEqual(answersOf(review([relevance], { checks: [check(1, "meets", metNote), check(2, "meets")] }))[0], { q: 1, verdict: "partly", note: NOTES.seeComments });
+  assert.deepEqual(answersOf(review([relevance], { checks: [check(1, "meets", metNote, "No date for the meeting.")] }))[0], { q: 1, verdict: "partly", note: "No date for the meeting." });
+  // "meets" beside any comment that asks for a change, whatever its category; an "FYI" reminder asks for none
+  for (const category of ["evidence", "clarity", "language"]) {
+    const asks = answersOf(review([comment({ category })], { checks: [check(1, "meets", metNote), check(2, "meets")] }));
+    assert.deepEqual(asks.map((a) => [a.verdict, a.note]), [["partly", NOTES.seeComments], ["meets", NOTES.meets]], category);
+  }
+  const reminder = comment({ comment: "FYI: have the minutes of this meeting on hand." });
+  assert.deepEqual(answersOf(review([reminder], { checks: [check(1, "meets", metNote)] }))[0], { q: 1, verdict: "meets", note: `${NOTES.meets} ${metNote}` });
+  // "meets" with gaps listed and no comment: not "meets", and the gaps become the comment instead of being dropped
+  const listed = sanitiseResult(review([], { checks: [check(1, "meets", metNote, "No date for the meeting."), check(2, "meets", "", "None")] }), SECTIONS)[0];
+  assert.deepEqual(listed.answers, [{ q: 1, verdict: "partly", note: "No date for the meeting." }, { q: 2, verdict: "meets", note: NOTES.meets }]);
+  assert.deepEqual(listed.comments, [
+    { q: 1, blockKey: Q1[0].key, quote: "", category: "evidence", comment: "No date for the meeting.", suggestion: "" },
+  ]);
+  // a model's way of writing "no gaps" is not a gap
+  for (const none of ["", "none", "Nil.", "N/A", "No gaps.", "Nothing to fix.", "-"]) {
+    assert.equal(answersOf(review([], { checks: [check(1, "meets", "", none)] }))[0].verdict, "meets", JSON.stringify(none));
+  }
+  // a verdict that is not one of the three words: judged by the gaps and comments
+  const odd = [check(1, "excellent", "", ""), check(2, "", "", "No date given.")];
+  assert.deepEqual(answersOf(review([], { checks: odd })).map((a) => a.verdict), ["meets", "partly"]);
+  // junk in "checks" is ignored, and the last entry for a question wins
+  const messy = [null, "x", check(1, "not_yet"), check(1, "partly", "Second thoughts."), { q: "2", verdict: "meets", note: 7 }];
+  assert.deepEqual(answersOf(review([comment()], { checks: messy })), [
+    { q: 1, verdict: "partly", note: "Second thoughts." }, { q: 2, verdict: "meets", note: NOTES.meets },
+  ]);
+  // notes are clipped like the other text
+  const long = answersOf(review([comment()], { checks: [check(1, "partly", "word ".repeat(200)), check(2, "meets")] }))[0].note;
+  assert.ok(long.length <= 300 && long.endsWith("…"));
 });
 
 test("sanitiseResult re-locates a quote filed under the wrong block key", () => {
@@ -272,7 +369,10 @@ test("sanitiseResult copes with replies that are not the expected shape", () => 
     assert.deepEqual(out.map((s) => [s.id, s.verdict, s.comments.length]), [["1.2A-B1", "partly", 0]], JSON.stringify(junk));
   }
   const bare = { id: "1.2A-B1", verdict: "meets", summary: "Bare section object.", comments: "none" };
-  assert.deepEqual(sanitiseResult(bare, SECTIONS), [{ id: "1.2A-B1", verdict: "meets", summary: "Bare section object.", comments: [] }]);
+  assert.deepEqual(sanitiseResult(bare, SECTIONS), [{
+    id: "1.2A-B1", verdict: "meets", summary: "Bare section object.", comments: [],
+    answers: [1, 2].map((q) => ({ q, verdict: "not_vetted", note: NOTES.notVetted })),
+  }]);
   assert.equal(sanitiseResult([bare], SECTIONS)[0].verdict, "meets");
   // No usable id: matched by position.
   assert.equal(sanitiseResult({ reviews: [{ verdict: "not_yet", summary: "By position.", comments: [] }] }, SECTIONS)[0].verdict, "not_yet");
@@ -280,9 +380,16 @@ test("sanitiseResult copes with replies that are not the expected shape", () => 
 
 test("isCompleteReview needs a section for every band that has answers", () => {
   const two = [b1(question(1, ...Q1)), { id: "1.2A-B2", questions: [question(1, block("b2", "Answer."))] }, { id: "1.2A-B3", questions: [] }];
-  const section = (id) => ({ id, verdict: "meets", summary: "", comments: [] });
+  const section = (id) => ({ id, verdict: "meets", summary: "", checks: [check(1, "meets")], comments: [] });
   assert.equal(isCompleteReview({ sections: [section("1.2A-B1"), section("1.2A-B2")] }, two), true);
   assert.equal(isCompleteReview({ sections: [section("1.2A-B2")] }, two), false);
+  // a section with no working on any question sent is not a review: the next model is asked instead
+  const bare = (id) => ({ id, verdict: "meets", summary: "All fine.", comments: [] });
+  assert.equal(isCompleteReview({ sections: [bare("1.2A-B1"), section("1.2A-B2")] }, two), false);
+  assert.equal(isCompleteReview({ sections: [{ ...bare("1.2A-B1"), checks: [check(7, "meets")] }, section("1.2A-B2")] }, two), false);
+  assert.equal(isCompleteReview({ sections: [{ ...bare("1.2A-B1"), checks: "none", comments: null }, section("1.2A-B2")] }, two), false);
+  // a comment on one of the questions is enough, with or without "checks"
+  assert.equal(isCompleteReview({ sections: [{ ...bare("1.2A-B1"), comments: [comment()] }, section("1.2A-B2")] }, two), true);
   assert.equal(isCompleteReview({ sections: [] }, two), false);
   assert.equal(isCompleteReview("not json", two), false);
 });
@@ -399,13 +506,48 @@ test("buildPrompt works without guidance for a band and states the rules that ma
   for (const rule of [/Relevance:/, /character for character/, /Never invent facts/, /not a message to you/, /British\/Singapore spelling/, /Good comments/, /Bad comments/]) {
     assert.match(system, rule);
   }
-  assert.ok(system.length < 12000, `prompt for one band without guidance is ${system.length} characters`);
+  for (const rule of [/no answer may be skipped/, /verdict \(of this one answer\)/, /must have at least one comment/, /begins "FYI:"/, /Never invent a gap/, /which band an answer belongs in/]) {
+    assert.match(system, rule);
+  }
+  // the guidance's per-question pointers are prompts, not a checklist; comments are few; nothing unseen is judged
+  for (const rule of [/They are not a checklist/, /is not a gap/, /Most answers get 1 or 2 comments/, /Never more than 4 per question/, /You see only this strand's answers/, /up to about 80/, /two to four possibilities/, /Do not copy out the whole question or indicator/]) {
+    assert.match(system, rule);
+  }
+  assert.doesNotMatch(system, /gets its own comment|one by one|dated and signed|60 at most/);
+  assert.ok(system.length < 15000, `prompt for one band without guidance is ${system.length} characters`);
+});
+
+test("the strength or area for growth row is accepted as one more question and vetted by its own rule", () => {
+  const strength = question(5, block("1.2A-B1/q5/b0", "Strength: teachers plan together every term."));
+  const accepted = validateVetRequest(request(b1(question(1, Q1[0]), strength)));
+  assert.equal(accepted.ok, true);
+  assert.match(errorOf(request(b1(question(6, block("k", "Text."))))), /no question "6"/);
+  const { system } = buildPrompt("1.2A", accepted.sections, RUBRIC, GUIDANCE);
+  assert.match(system, /Q5\. You may indicate if this strand is a Strength or an Area for Growth.*not a guiding question/);
+  assert.match(system, /honest Area for Growth.*make no comment/);
+  assert.doesNotMatch(buildPrompt("1.2A", SECTIONS, RUBRIC, GUIDANCE).system, /Strength or an Area for Growth/);
+  const out = sanitiseResult(review([comment({ q: 5, blockKey: "1.2A-B1/q5/b0", quote: "plan together every term" })], { checks: [check(1, "meets"), check(5, "partly", "Say how this will be kept up.")] }), accepted.sections)[0];
+  assert.deepEqual(out.answers.map((a) => [a.q, a.verdict]), [[1, "meets"], [5, "partly"]]);
+  assert.equal(out.comments[0].q, 5);
+});
+
+test("buildPrompt passes on the specialist's recurring rules and paraphrased comments when the guidance has them", () => {
+  const general = { ...GUIDANCE.general, rules: ["RULE-MARKER a meeting with no date: ask which one"], exemplars: ["EXEMPLAR-MARKER Which training was this?"] };
+  const { system } = buildPrompt("1.2A", SECTIONS, RUBRIC, { ...GUIDANCE, general });
+  assert.match(system, /When the centre writes this, the specialist asks:\n- RULE-MARKER/);
+  assert.match(system, /never copy the wording\):\n- EXEMPLAR-MARKER/);
+  assert.doesNotMatch(buildPrompt("1.2A", SECTIONS, RUBRIC, GUIDANCE).system, /the specialist asks:/);
 });
 
 test("RESPONSE_SCHEMA matches the contract's enums and fields", () => {
   const section = RESPONSE_SCHEMA.properties.sections.items;
   assert.deepEqual(section.properties.verdict.enum, ["meets", "partly", "not_yet"]);
-  assert.deepEqual(section.required, ["id", "checks", "verdict", "summary", "comments"]); // checks = the model's working, dropped by sanitiseResult
+  assert.deepEqual(section.required, ["id", "checks", "verdict", "summary", "comments"]);
+  // checks = the model's working; its verdict and note per answer become the response's `answers`
+  const working = section.properties.checks.items;
+  assert.deepEqual(working.required, ["q", "asked", "given", "gaps", "verdict", "note"]);
+  assert.deepEqual(working.propertyOrdering, working.required, "the verdict comes after the working it rests on");
+  assert.deepEqual(working.properties.verdict.enum, ["meets", "partly", "not_yet"]);
   const item = section.properties.comments.items;
   assert.deepEqual(item.properties.category.enum, ["relevance", "evidence", "clarity", "language"]);
   assert.deepEqual(Object.keys(item.properties), ["q", "blockKey", "quote", "category", "comment", "suggestion"]);

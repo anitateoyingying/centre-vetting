@@ -68,6 +68,8 @@ function fakeReview(prompt) {
     const lastBlock = last.blocks[last.blocks.length - 1];
     return {
       id, verdict: VERDICT_BY_BAND[id.slice(-1)], summary: `Fake summary for ${id}.`,
+      // the model's working: a verdict for every answer except the last one of the band, which it "forgets"
+      checks: questions.slice(0, -1).map((q) => ({ q: q.n, asked: "a", given: "b", gaps: "", verdict: "meets", note: "" })),
       comments: [
         { q: first.n, blockKey: first.blocks[0].key, quote: /\S+(?: \S+){0,6}/.exec(first.blocks[0].text)[0], category: "evidence", comment: `Fake evidence comment on ${id}.`, suggestion: "State who did this and when." },
         { q: last.n, blockKey: "not-a-key", quote: /\S+(?: \S+){0,4}$/.exec(lastBlock.text.trimEnd())[0], category: "language", comment: `Fake language comment on ${id}.`, suggestion: "" },
@@ -305,7 +307,12 @@ test("upload, completeness, vetting, review, both exports and a second upload of
     assert.equal(vetted.length, 28);
     assert.equal(state.comments.filter((c) => c.source === "ai").length, vetted.length * 3);
     for (const section of vetted) {
-      assert.deepEqual(state.results[section.id], { verdict: VERDICT_BY_BAND[section.band], summary: `Fake summary for ${section.id}.` });
+      // every answer sent comes back with a verdict: the first has a relevance comment, so its "meets" is corrected;
+      // the last was left out of the model's working and is judged by its comment; the ones between meet.
+      const sent = section.questions.filter((q) => q.answered).map((q) => q.n);
+      const answers = sent.map((q, i) => (i === sent.length - 1 ? { q, verdict: "partly", note: "See the comments on this answer." }
+        : i === 0 ? { q, verdict: "partly", note: "See the comments on this answer." } : { q, verdict: "meets", note: "Meets the indicator." }));
+      assert.deepEqual(state.results[section.id], { verdict: VERDICT_BY_BAND[section.band], summary: `Fake summary for ${section.id}.`, answers });
       assert.equal(await page.locator(`.band-chip[data-section="${section.id}"] .chip.v-${VERDICT_BY_BAND[section.band]}`).count(), 1, section.id);
       const blockText = (key) => section.questions.flatMap((q) => q.blocks).find((b) => b.key === key).text;
       const [evidence, language, unplaced] = ["evidence", "language", "unplaced"].map((kind) => ai(kind, section.id));

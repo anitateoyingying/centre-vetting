@@ -146,6 +146,7 @@ test("vet sends the rubric as a system instruction, the answers as the user turn
   assert.deepEqual(await res.json(), {
     sections: [{
       id: "1.2A-B1", verdict: "partly", summary: "Gives no dates.",
+      answers: [{ q: 1, verdict: "partly", note: "See the comments on this answer." }], // one per answer sent
       comments: [{ q: 1, blockKey: "1.2A-B1/q1/b0", quote: "monthly curriculum meeting", category: "evidence", comment: "State when this was done.", suggestion: "" }],
     }],
     model: "gemini-3.5-flash",

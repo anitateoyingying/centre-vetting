@@ -1,7 +1,7 @@
 "use strict";
 
 // Vetting summary (.docx) built with the docx library: preschool, date, requirement,
-// completeness table, then per strand and band the verdict, summary and open comments.
+// completeness table, then per strand and band the verdict, summary, the verdict on each answer and open comments.
 (function () {
   const SA = window.SAApp;
   const REQUIREMENT = "Requirement: Band 1 of items 1.1 to 4.1 (all ten strands) must be complete for Certification level, "
@@ -51,12 +51,36 @@
     return paragraphs;
   }
 
+  const SAYS_ITSELF = ["meets", "not_vetted"]; // their AI notes open with "Meets the indicator" / "Not vetted"
+
+  // The verdict on one answer → one line, named as the AI's unless the specialist set it herself. The note is left
+  // out where an open comment on that question says the same thing (the comment is printed just below).
+  function answerLine(answer, comments) {
+    const label = SA.ANSWER_VERDICT[answer.verdict].label;
+    if (answer.edited) return `Question ${answer.q}, verdict: ${label}.`;
+    const repeated = comments.some((c) => c.q === answer.q && c.comment.trim() === answer.note.trim());
+    const note = repeated ? "" : answer.note.trim();
+    const parts = SAYS_ITSELF.includes(answer.verdict) && note ? [note] : [label, note];
+    const text = parts.filter(Boolean).join(". ");
+    return `Question ${answer.q}, AI verdict: ${text}${/[.!?…]$/.test(text) ? "" : "."}`;
+  }
+
+  // One line per answered question, so that an answer with no comment still shows as vetted ("Meets the
+  // indicator") or as not vetted. Nothing is printed for an answer whose verdict the specialist cleared, nor for
+  // a band whose verdict she cleared: what she removed from the screen does not go into the summary.
+  function answerParagraphs(D, result, comments) {
+    if (!result || !result.verdict) return [];
+    return (result.answers || []).filter((answer) => answer.verdict)
+      .map((answer) => plain(D, answerLine(answer, comments)));
+  }
+
   function bandParagraphs(D, section, result, comments) {
     const paragraphs = [new D.Paragraph({
       text: `Band ${section.band}: ${[statusLabel(section), verdictLabel(result).toLowerCase()].filter(Boolean).join(", ")}`,
       heading: D.HeadingLevel.HEADING_3,
     })];
     if (result && result.summary.trim()) paragraphs.push(plain(D, result.summary.trim()));
+    paragraphs.push(...answerParagraphs(D, result, comments));
     if (!comments.length) paragraphs.push(plain(D, "No open comments."));
     return paragraphs.concat(comments.flatMap((comment) => commentParagraphs(D, comment)));
   }

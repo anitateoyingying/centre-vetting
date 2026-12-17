@@ -49,6 +49,9 @@ function guidance(raw) {
       principles: texts(raw.general.principles, "general.principles"),
       writing: texts(raw.general.writing, "general.writing"),
       commentStyle: texts(raw.general.commentStyle, "general.commentStyle"),
+      // optional: "when the centre writes X, ask Y" rules, and comments in the specialist's register (paraphrased)
+      ...(raw.general.rules ? { rules: texts(raw.general.rules, "general.rules") } : {}),
+      ...(raw.general.exemplars ? { exemplars: texts(raw.general.exemplars, "general.exemplars") } : {}),
     },
     bands: Object.fromEntries(Object.entries(raw.bands).map(([id, value]) => [id, band(value, id)])),
   };

@@ -109,6 +109,9 @@
     const parts = [`${tally.done} of 10 strands vetted`];
     if (tally.failed) parts.push(`${tally.failed} could not be vetted (use Retry)`);
     if (tally.skipped) parts.push(`${tally.skipped} had nothing to vet`);
+    // every answer sent has a verdict; the ones the AI's reply did not cover are counted here, never dropped
+    const unvetted = Object.values(SA.state.results).flatMap((r) => r.answers || []).filter((a) => a.verdict === "not_vetted").length;
+    if (unvetted) parts.push(`${unvetted} ${unvetted === 1 ? "answer was" : "answers were"} not vetted (marked in the review below)`);
     return `${parts.join(", ")}.`;
   }
 
