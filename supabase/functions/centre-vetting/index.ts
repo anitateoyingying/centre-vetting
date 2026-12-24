@@ -16,6 +16,27 @@ const GEMINI_KEYS = [
   Deno.env.get("GEMINI_API_KEY") || "",
 ].filter(Boolean);
 const MISTRAL_API_KEY = Deno.env.get("MISTRAL_API_KEY") || "";
+// Which AI reads the answers. One secret, three positions:
+//   CENTRE_VETTING_AI=azure  the owner's Azure AI Foundry deployment ONLY (no fallback to the free providers)
+//   CENTRE_VETTING_AI=off    no AI call at all (the kill switch)
+//   anything else / unset    the free provider pool below
+const AI_MODE = (Deno.env.get("CENTRE_VETTING_AI") || "free").trim().toLowerCase();
+const AZURE_KEY = Deno.env.get("AZURE_AI_KEY") || "";
+const AZURE_DEPLOYMENT = (Deno.env.get("AZURE_AI_DEPLOYMENT") || "").trim();
+// The key is only ever sent to an https Azure AI host of the owner's resource: anything else leaves Azure unusable.
+const AZURE_HOST = /^[a-z0-9][a-z0-9-]{1,62}\.(openai\.azure\.com|services\.ai\.azure\.com|cognitiveservices\.azure\.com)$/;
+function azureBase(raw: string): string {
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === "https:" && !url.port && !url.username && !url.password && AZURE_HOST.test(url.hostname) ? `https://${url.hostname}` : "";
+  } catch {
+    return "";
+  }
+}
+const AZURE_BASE = azureBase(Deno.env.get("AZURE_AI_ENDPOINT") || "");
+const AZURE_READY = !!(AZURE_BASE && AZURE_KEY && /^[\w.-]{1,64}$/.test(AZURE_DEPLOYMENT));
+const AI_OFF = "AI vetting is switched off. The automatic checks and your own comments still work.";
+const AZURE_NOT_SET = "AI vetting is not set up correctly on the server. No answers were sent to any AI.";
 // Each model has its own free daily quota, so more models = more free capacity. Vetting quality matters more than
 // speed here, so the full Flash models go first (on the sample report they found about twice the gaps the lite
 // models did, but took over a minute per strand). They share one time budget; when it runs out the fast lite and
@@ -147,7 +168,44 @@ async function callMistral(prompt: Prompt, parse: Parse, signal: AbortSignal): P
   }
 }
 
+// Azure AI Foundry, OpenAI v1 chat completions. No temperature: reasoning deployments reject it.
+async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Promise<ProviderResult> {
+  const body = {
+    model: AZURE_DEPLOYMENT,
+    max_completion_tokens: MAX_TOKENS,
+    response_format: { type: "json_object" },
+    messages: [{ role: "system", content: prompt.system }, { role: "user", content: prompt.user }],
+  };
+  try {
+    const res = await fetch(`${AZURE_BASE}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "api-key": AZURE_KEY },
+      body: JSON.stringify(body),
+      redirect: "error", // the key never follows a redirect to another host
+      signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { error: `Azure HTTP ${res.status} ${data?.error?.code || ""}`.trim(), quota: res.status === 429 };
+    const choice = data?.choices?.[0];
+    if (choice?.finish_reason === "content_filter") return { error: "Azure: stopped by the content filter" };
+    const content = choice?.message?.content;
+    if (!content) return { error: "Azure: empty response" };
+    let parsed: unknown;
+    try {
+      parsed = extractJson(content);
+    } catch {
+      return { error: "Azure: unparseable output" };
+    }
+    const value = parse(parsed);
+    return value ? { value } : { error: "Azure: malformed output" };
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    return { error: `Azure: ${message(e)}` };
+  }
+}
+
 function buildAttempts(prompt: Prompt, parse: Parse): Attempt[] {
+  if (AI_MODE === "azure") return [{ label: `azure:${AZURE_DEPLOYMENT}`, run: (signal) => callAzure(prompt, parse, signal) }];
   const attempts: Attempt[] = [];
   for (const { model, plain, slow } of MODEL_CHAIN) {
     GEMINI_KEYS.forEach((key, k) => {
@@ -208,6 +266,13 @@ async function runPool(attempts: Attempt[], skip: number): Promise<Response> {
 }
 
 function vet(strand: string, sections: VetSection[], skip: number): Promise<Response> {
+  // Checked before the prompt is built: when the switch is off, or Azure is chosen but not usable, nothing is sent
+  // anywhere. Azure mode never falls back to the free providers.
+  if (AI_MODE === "off") return Promise.resolve(json({ error: AI_OFF, aiOff: true }, 503));
+  if (AI_MODE === "azure" && !AZURE_READY) {
+    console.error("centre-vetting: CENTRE_VETTING_AI=azure but AZURE_AI_ENDPOINT, AZURE_AI_KEY or AZURE_AI_DEPLOYMENT is missing or not valid");
+    return Promise.resolve(json({ error: AZURE_NOT_SET }, 503));
+  }
   const prompt = buildPrompt(strand, sections, RUBRIC, GUIDANCE);
   // A reply that misses a requested band counts as a provider failure, so it is retried or handed to the next model.
   const parse: Parse = (value) => (isCompleteReview(value, sections) ? sanitiseResult(value, sections) : null);

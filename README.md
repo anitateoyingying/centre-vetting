@@ -106,3 +106,20 @@ Secrets the function reads (set them in the Supabase project; never in code):
 | `MISTRAL_API_KEY` | optional; last fallback |
 
 The page itself is static: publish the repository with GitHub Pages.
+
+## Which AI reads the answers
+
+One server secret, `CENTRE_VETTING_AI`, has three positions:
+
+| Value | What happens |
+|---|---|
+| `azure` | Answers go only to your own Azure AI Foundry deployment. There is no fallback to the free providers: if Azure fails, the strand is "Not vetted". |
+| `off` | The kill switch. No answer is sent to any AI; the automatic checks and manual comments still work. |
+| unset or `free` | The free provider pool. |
+
+Azure mode also needs `AZURE_AI_ENDPOINT` (`https://<resource>.openai.azure.com`), `AZURE_AI_KEY` and
+`AZURE_AI_DEPLOYMENT`. The key is only ever sent to an https Azure AI host, never follows a redirect, and is never
+logged or returned.
+
+To switch: `npx supabase secrets set CENTRE_VETTING_AI=off --project-ref <ref>` (or edit the secret in the Supabase
+dashboard under Edge Functions, Secrets). To cut Azure off at the source, regenerate the keys of the Azure resource.

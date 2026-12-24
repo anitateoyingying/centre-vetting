@@ -307,3 +307,51 @@ test("an unexpected failure still returns a JSON error with CORS headers", async
   assertCors(res);
   assert.match((await res.json()).error, /Something went wrong/);
 });
+
+// ---- Azure AI Foundry mode and the kill switch ----
+const AZ = { ...ENV, CENTRE_VETTING_AI: "azure", AZURE_AI_ENDPOINT: "https://my-res.openai.azure.com/", AZURE_AI_KEY: "az-key", AZURE_AI_DEPLOYMENT: "vetting-gpt" };
+const azure = (value, status = 200) => new Response(JSON.stringify(status === 200 ? { choices: [{ finish_reason: "stop", message: { content: JSON.stringify(value) } }] } : { error: { code: "x", message: "secret detail" } }), { status });
+
+test("azure mode: answers go only to the owner's Azure deployment, with the key in the api-key header", async () => {
+  const handler = await load(AZ);
+  const calls = scriptFetch(() => azure(REVIEW));
+  const res = await handler(post(vetBody()));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).model, "azure:vetting-gpt");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://my-res.openai.azure.com/openai/v1/chat/completions");
+  assert.equal(calls[0].headers["api-key"], "az-key");
+  assert.equal(calls[0].body.model, "vetting-gpt");
+});
+
+test("azure mode: a failing or rate-limited Azure never falls back to the free providers, and its error text is not passed on", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const handler = await load(AZ);
+  const logged = mock.method(console, "error", () => {});
+  const calls = scriptFetch((call, n) => { if (n === 1) setImmediate(() => mock.timers.tick(1500)); return azure("no", 500); });
+  const res = await handler(post(vetBody()));
+  logged.mock.restore();
+  assert.equal(res.status, 502);
+  assert.ok(calls.length >= 1 && calls.every((c) => c.url.startsWith("https://my-res.openai.azure.com/")));
+  assert.doesNotMatch(JSON.stringify(await res.json()), /secret detail|az-key/);
+});
+
+test("azure mode: an endpoint that is not an https Azure AI host is refused and nothing is sent", async () => {
+  for (const bad of ["http://my-res.openai.azure.com", "https://evil.example.com", "https://my-res.openai.azure.com.evil.io", "https://user:pw@my-res.openai.azure.com", "https://my-res.openai.azure.com:8443", ""]) {
+    const handler = await load({ ...AZ, AZURE_AI_ENDPOINT: bad });
+    noFetch();
+    assert.equal((await handler(post(vetBody()))).status, 503, bad);
+  }
+  const noKey = await load({ ...AZ, AZURE_AI_KEY: "" });
+  noFetch();
+  assert.equal((await noKey(post(vetBody()))).status, 503);
+});
+
+test("kill switch: CENTRE_VETTING_AI=off sends nothing to any AI and says so", async () => {
+  const handler = await load({ ...AZ, CENTRE_VETTING_AI: "off" });
+  noFetch();
+  const res = await handler(post(vetBody()));
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error, /switched off/);
+  assert.equal((await handler(post({ password: "vetting-pw", action: "verify" }))).status, 200);
+});
