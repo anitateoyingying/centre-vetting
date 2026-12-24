@@ -25,7 +25,7 @@
 
   // ===== state =====
   // comments: Comment[] (see CONTRACT section 3); results: sectionId -> {verdict, summary, answers: [{q, verdict, note}]};
-  // vet: strandKey -> {status: "waiting"|"running"|"done"|"failed"|"skipped", error, trimmed}
+  // vet: strandKey -> {status: "waiting"|"running"|"done"|"failed"|"skipped", error, trimmed, light}
   function freshState() {
     return {
       report: null, comments: [], results: {}, vet: {}, progress: null, running: false, dirty: false,
@@ -338,13 +338,16 @@
     if (status === 401) throw apiError("The password was not accepted.", { auth: true });
     if (status !== 200) throw apiError(data.error || `The server returned an error (${status}). Please try again.`, { final: status === 400 });
     if (!Array.isArray(data.sections)) throw apiError("The server sent back an unexpected answer. Please try again.");
-    return data.sections;
+    return { sections: data.sections, light: isLightModel(data.model) };
   }
 
+  // The server falls back to lighter models when the main ones are out of daily quota or too slow.
+  const isLightModel = (model) => /lite|gemma|mistral/i.test(String(model));
+
   async function fetchStrand(strandKey, batches) {
-    const results = [];
-    for (const batch of batches) results.push(...await fetchBatch(strandKey, batch));
-    return results;
+    const replies = [];
+    for (const batch of batches) replies.push(await fetchBatch(strandKey, batch));
+    return { results: replies.flatMap((r) => r.sections), light: replies.some((r) => r.light) };
   }
 
   async function withOneRetry(task) {
@@ -414,9 +417,9 @@
     if (!batches.length) return setVet(strandKey, { status: "skipped" });
     setVet(strandKey, { status: "running" });
     try {
-      const results = await withOneRetry(() => fetchStrand(strandKey, batches));
+      const { results, light } = await withOneRetry(() => fetchStrand(strandKey, batches));
       applyVetResult(strandKey, results);
-      setVet(strandKey, { status: "done", trimmed });
+      setVet(strandKey, { status: "done", trimmed, light });
     } catch (err) {
       setVet(strandKey, { status: "failed", error: err.message });
       if (err.auth) throw err;

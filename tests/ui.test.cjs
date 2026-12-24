@@ -75,7 +75,7 @@ function mockAnswers(section) {
 function vetResponse(body, opts) {
   const verdicts = opts.verdicts || { 1: "meets", 2: "partly", 3: "not_yet" };
   return {
-    model: "mock", fallbacksUsed: [],
+    model: opts.model || "mock", fallbacksUsed: [],
     sections: body.sections.map((section) => ({
       id: section.id, verdict: verdicts[section.id.slice(-1)], summary: `Mock summary for ${section.id}.`,
       answers: mockAnswers(section),
@@ -290,6 +290,15 @@ test("completeness: tiles, grid chips and Band 1 call-out match the report", { s
   }
   assert.equal(calls.filter((c) => c.action === "vet").length, 0, "nothing is sent before Vet report is clicked");
   assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("vetting: a strand answered by a lighter fallback model says so", { skip }, async () => {
+  const { page, context } = await newPage({ model: "gemini-3.5-flash-lite" });
+  await unlock(page);
+  await loadSample(page);
+  await page.evaluate(() => window.SAApp.runVetting(["1.2A"]));
+  assert.match(await page.textContent('.cgrid-row[data-strand="1.2A"] .vet-cell'), /Vetted.*lighter AI model/);
   await context.close();
 });
 

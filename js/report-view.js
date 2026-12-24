@@ -5,6 +5,7 @@
   const SA = window.SAApp;
   const { el } = SA;
   const COLUMNS = ["Strand", "Band 1", "Band 2", "Band 3", "Bands 4–5", "AI vetting"];
+  const LIGHT_NOTE = "A lighter AI model answered because the main one was busy or out of today's free quota. Comments may be weaker: vet again later or tomorrow.";
   const TRIMMED_NOTE = "Part of a very long answer was not sent to the AI, so it has no AI comments.";
 
   const isComplete = (section) => section.status === "complete";
@@ -221,6 +222,7 @@
     else if (info.status === "done") {
       cell.append(SA.icon("check"), "Vetted", miniButton("Vet again", `revet-${strand.key}`, rerun, true));
       if (info.trimmed) cell.append(el("span", "vet-note", TRIMMED_NOTE));
+      if (info.light) cell.append(el("span", "vet-note", LIGHT_NOTE));
     } else if (info.status === "failed") {
       cell.append(SA.icon("alert"), "Not vetted", miniButton("Retry", `retry-${strand.key}`, rerun, false),
         el("span", "vet-error", info.error || ""));
