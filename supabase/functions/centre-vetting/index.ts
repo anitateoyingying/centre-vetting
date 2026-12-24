@@ -24,7 +24,7 @@ const AI_MODE = (Deno.env.get("CENTRE_VETTING_AI") || "free").trim().toLowerCase
 const AZURE_KEY = Deno.env.get("AZURE_AI_KEY") || "";
 const AZURE_DEPLOYMENT = (Deno.env.get("AZURE_AI_DEPLOYMENT") || "").trim();
 // The key is only ever sent to an https Azure AI host of the owner's resource: anything else leaves Azure unusable.
-const AZURE_HOST = /^[a-z0-9][a-z0-9-]{1,62}\.(openai\.azure\.com|services\.ai\.azure\.com|cognitiveservices\.azure\.com)$/;
+const AZURE_HOST = /^[a-z0-9][a-z0-9-]{1,62}\.services\.ai\.azure\.com$/;
 function azureBase(raw: string): string {
   try {
     const url = new URL(raw.trim());
@@ -35,6 +35,14 @@ function azureBase(raw: string): string {
 }
 const AZURE_BASE = azureBase(Deno.env.get("AZURE_AI_ENDPOINT") || "");
 const AZURE_READY = !!(AZURE_BASE && AZURE_KEY && /^[\w.-]{1,64}$/.test(AZURE_DEPLOYMENT));
+// Azure mode is metered: every AI request first takes one of the day's slots from a counter in the database (an
+// atomic increment), so a leaked portal password cannot run up a bill. If the counter cannot be reached, nothing is sent.
+const SUPABASE_URL = (Deno.env.get("SUPABASE_URL") || "").replace(/\/+$/, "");
+const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+const capSetting = Number(Deno.env.get("CENTRE_VETTING_DAILY_CAP") ?? "150");
+const DAILY_CAP = Number.isFinite(capSetting) && capSetting >= 0 ? Math.floor(capSetting) : 0;
+const CAP_REACHED = `Today's AI limit (${DAILY_CAP} requests) has been reached. It resets at midnight, Singapore time.`;
+const COUNTER_DOWN = "The AI usage counter could not be reached, so no answers were sent to the AI. Please try again.";
 const AI_OFF = "AI vetting is switched off. The automatic checks and your own comments still work.";
 const AZURE_NOT_SET = "AI vetting is not set up correctly on the server. No answers were sent to any AI.";
 // Each model has its own free daily quota, so more models = more free capacity. Vetting quality matters more than
@@ -168,27 +176,35 @@ async function callMistral(prompt: Prompt, parse: Parse, signal: AbortSignal): P
   }
 }
 
-// Azure AI Foundry, OpenAI v1 chat completions. No temperature: reasoning deployments reject it.
+// Claude on Microsoft Foundry (Messages API). Plain fetch like the other providers here, so the function keeps no
+// dependencies. Thinking is always on for this model family; effort is set explicitly and no sampling values are sent.
+type Usage = { input: number; output: number; requestId: string };
+let lastAzureUsage: Usage | null = null;
 async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Promise<ProviderResult> {
   const body = {
     model: AZURE_DEPLOYMENT,
-    max_completion_tokens: MAX_TOKENS,
-    response_format: { type: "json_object" },
-    messages: [{ role: "system", content: prompt.system }, { role: "user", content: prompt.user }],
+    max_tokens: MAX_TOKENS,
+    output_config: { effort: "medium" },
+    system: prompt.system,
+    messages: [{ role: "user", content: prompt.user }],
   };
   try {
-    const res = await fetch(`${AZURE_BASE}/openai/v1/chat/completions`, {
+    const res = await fetch(`${AZURE_BASE}/anthropic/v1/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "api-key": AZURE_KEY },
+      headers: { "Content-Type": "application/json", "api-key": AZURE_KEY, "anthropic-version": "2026-10-21" },
       body: JSON.stringify(body),
       redirect: "error", // the key never follows a redirect to another host
       signal,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) return { error: `Azure HTTP ${res.status} ${data?.error?.code || ""}`.trim(), quota: res.status === 429 };
-    const choice = data?.choices?.[0];
-    if (choice?.finish_reason === "content_filter") return { error: "Azure: stopped by the content filter" };
-    const content = choice?.message?.content;
+    if (!res.ok) return { error: `Azure HTTP ${res.status} ${data?.error?.type || ""}`.trim(), quota: res.status === 429 };
+    lastAzureUsage = {
+      input: Number(data?.usage?.input_tokens) || 0, output: Number(data?.usage?.output_tokens) || 0,
+      requestId: res.headers.get("apim-request-id") || res.headers.get("request-id") || "",
+    };
+    if (data?.stop_reason !== "end_turn") return { error: `Azure: stopped early (${String(data?.stop_reason).slice(0, 40)})` };
+    const blocks: unknown[] = Array.isArray(data?.content) ? data.content : [];
+    const content = blocks.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: unknown }).text ?? "") : "")).join("");
     if (!content) return { error: "Azure: empty response" };
     let parsed: unknown;
     try {
@@ -201,6 +217,24 @@ async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Pro
   } catch (e) {
     if (isAbort(e)) throw e;
     return { error: `Azure: ${message(e)}` };
+  }
+}
+
+// Takes one of today's AI slots. Returns the count used so far, null when the cap is reached, "down" on any failure.
+async function takeDailySlot(): Promise<number | null | "down"> {
+  if (!SUPABASE_URL || !SERVICE_KEY) return "down";
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ai_usage_take`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` },
+      body: JSON.stringify({ p_tool: "centre-vetting", p_cap: DAILY_CAP }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return "down";
+    const used: unknown = await res.json();
+    return used === null ? null : Number.isInteger(used) ? used as number : "down";
+  } catch {
+    return "down";
   }
 }
 
@@ -222,7 +256,7 @@ function buildAttempts(prompt: Prompt, parse: Parse): Attempt[] {
 
 // Walks the provider pool: a quota error moves straight on, any other failure is retried once. `skip` is the
 // skipProviders test hook (start further down the chain, but always leave one provider to try).
-async function runPool(attempts: Attempt[], skip: number): Promise<Response> {
+async function runPool(attempts: Attempt[], skip: number, extra: () => Record<string, unknown> = () => ({})): Promise<Response> {
   const pool = attempts.slice(Math.max(0, Math.min(skip, attempts.length - 1)));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -232,7 +266,7 @@ async function runPool(attempts: Attempt[], skip: number): Promise<Response> {
   const labels = (): string[] => failures.map((failure) => failure.split(":")[0]);
   const done = (sections: SectionResult[], label: string): Response => {
     if (failures.length) console.error(`centre-vetting: fell back to ${label} after: ${failures.join(" | ")}`);
-    return json({ sections, model: label, fallbacksUsed: labels() });
+    return json({ sections, model: label, fallbacksUsed: labels(), ...extra() });
   };
   // The slow models share one budget. When it ends, the one running is cut off (a timeout for that model, not an
   // abort of the whole request) and the rest are skipped.
@@ -265,18 +299,41 @@ async function runPool(attempts: Attempt[], skip: number): Promise<Response> {
   }
 }
 
-function vet(strand: string, sections: VetSection[], skip: number): Promise<Response> {
+async function vet(strand: string, sections: VetSection[], skip: number): Promise<Response> {
   // Checked before the prompt is built: when the switch is off, or Azure is chosen but not usable, nothing is sent
   // anywhere. Azure mode never falls back to the free providers.
-  if (AI_MODE === "off") return Promise.resolve(json({ error: AI_OFF, aiOff: true }, 503));
-  if (AI_MODE === "azure" && !AZURE_READY) {
-    console.error("centre-vetting: CENTRE_VETTING_AI=azure but AZURE_AI_ENDPOINT, AZURE_AI_KEY or AZURE_AI_DEPLOYMENT is missing or not valid");
-    return Promise.resolve(json({ error: AZURE_NOT_SET }, 503));
+  if (AI_MODE === "off") return json({ error: AI_OFF, aiOff: true }, 503);
+  let used: number | null = null;
+  if (AI_MODE === "azure") {
+    if (!AZURE_READY) {
+      console.error("centre-vetting: CENTRE_VETTING_AI=azure but AZURE_AI_ENDPOINT, AZURE_AI_KEY or AZURE_AI_DEPLOYMENT is missing or not valid");
+      return json({ error: AZURE_NOT_SET }, 503);
+    }
+    const slot = await takeDailySlot();
+    if (slot === "down") {
+      console.error("centre-vetting: usage counter unreachable; request refused");
+      return json({ error: COUNTER_DOWN }, 503);
+    }
+    if (slot === null) {
+      console.error(`centre-vetting: daily cap of ${DAILY_CAP} reached; request refused`);
+      return json({ error: CAP_REACHED, capReached: true }, 429);
+    }
+    used = slot;
   }
   const prompt = buildPrompt(strand, sections, RUBRIC, GUIDANCE);
   // A reply that misses a requested band counts as a provider failure, so it is retried or handed to the next model.
   const parse: Parse = (value) => (isCompleteReview(value, sections) ? sanitiseResult(value, sections) : null);
-  return runPool(buildAttempts(prompt, parse), skip);
+  const started = Date.now();
+  lastAzureUsage = null;
+  const res = await runPool(buildAttempts(prompt, parse), skip, () => (used === null ? {} : { usage: { used, cap: DAILY_CAP } }));
+  // Audit line: who-less metadata only. Never the answers, the prompt, the reply or a key.
+  if (AI_MODE === "azure") {
+    console.log(JSON.stringify({
+      event: "centre-vetting.vet", strand, status: res.status, ms: Date.now() - started, usedToday: used, cap: DAILY_CAP,
+      inputTokens: lastAzureUsage?.input ?? 0, outputTokens: lastAzureUsage?.output ?? 0, requestId: lastAzureUsage?.requestId ?? "",
+    }));
+  }
+  return res;
 }
 
 // The request body as text, or null when it is larger than MAX_BODY_BYTES. The size is checked before the password

@@ -308,43 +308,96 @@ test("an unexpected failure still returns a JSON error with CORS headers", async
   assert.match((await res.json()).error, /Something went wrong/);
 });
 
-// ---- Azure AI Foundry mode and the kill switch ----
-const AZ = { ...ENV, CENTRE_VETTING_AI: "azure", AZURE_AI_ENDPOINT: "https://my-res.openai.azure.com/", AZURE_AI_KEY: "az-key", AZURE_AI_DEPLOYMENT: "vetting-gpt" };
-const azure = (value, status = 200) => new Response(JSON.stringify(status === 200 ? { choices: [{ finish_reason: "stop", message: { content: JSON.stringify(value) } }] } : { error: { code: "x", message: "secret detail" } }), { status });
+// ---- Azure AI Foundry mode (Claude), the daily cap and the kill switch ----
+const AZ = {
+  ...ENV, CENTRE_VETTING_AI: "azure", AZURE_AI_ENDPOINT: "https://my-res.services.ai.azure.com/", AZURE_AI_KEY: "az-key",
+  AZURE_AI_DEPLOYMENT: "claude-sonnet-5-6", SUPABASE_URL: "https://proj.supabase.co", SUPABASE_SERVICE_ROLE_KEY: "svc-key", CENTRE_VETTING_DAILY_CAP: "5",
+};
+const claude = (value, status = 200, stop = "end_turn") => new Response(JSON.stringify(status === 200
+  ? { stop_reason: stop, usage: { input_tokens: 11, output_tokens: 7 }, content: [{ type: "thinking", thinking: "" }, { type: "text", text: JSON.stringify(value) }] }
+  : { error: { type: "x_error", message: "secret detail" } }), { status, headers: { "apim-request-id": "req-1" } });
+const isCounter = (call) => call.url === "https://proj.supabase.co/rest/v1/rpc/ai_usage_take";
+const slot = (used) => new Response(JSON.stringify(used));
+const quiet = () => [mock.method(console, "log", () => {}), mock.method(console, "error", () => {})];
+const restore = (mocks) => mocks.forEach((m) => m.mock.restore());
 
-test("azure mode: answers go only to the owner's Azure deployment, with the key in the api-key header", async () => {
+test("azure mode: one slot is taken, then answers go only to the owner's Claude deployment, and the audit line holds no content", async () => {
   const handler = await load(AZ);
-  const calls = scriptFetch(() => azure(REVIEW));
+  const [logged, errors] = quiet();
+  const calls = scriptFetch((call) => (isCounter(call) ? slot(3) : claude(REVIEW)));
   const res = await handler(post(vetBody()));
+  const body = await res.json();
+  const line = String(logged.mock.calls[0].arguments[0]);
+  restore([logged, errors]);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).model, "azure:vetting-gpt");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "https://my-res.openai.azure.com/openai/v1/chat/completions");
-  assert.equal(calls[0].headers["api-key"], "az-key");
-  assert.equal(calls[0].body.model, "vetting-gpt");
+  assert.equal(body.model, "azure:claude-sonnet-5-6");
+  assert.deepEqual(body.usage, { used: 3, cap: 5 });
+  assert.deepEqual(calls.map((c) => c.url), ["https://proj.supabase.co/rest/v1/rpc/ai_usage_take", "https://my-res.services.ai.azure.com/anthropic/v1/messages"]);
+  assert.deepEqual(calls[0].body, { p_tool: "centre-vetting", p_cap: 5 });
+  assert.equal(calls[1].headers["api-key"], "az-key");
+  assert.equal(calls[1].headers["anthropic-version"], "2026-10-21");
+  assert.equal(calls[1].body.model, "claude-sonnet-5-6");
+  assert.ok(!("temperature" in calls[1].body) && !("thinking" in calls[1].body));
+  assert.match(line, /"inputTokens":11.*"outputTokens":7.*"requestId":"req-1"/);
+  assert.doesNotMatch(line, /monthly curriculum|az-key|svc-key/);
 });
 
-test("azure mode: a failing or rate-limited Azure never falls back to the free providers, and its error text is not passed on", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
+test("azure mode: the daily cap refuses the request before anything is sent to the AI", async () => {
   const handler = await load(AZ);
-  const logged = mock.method(console, "error", () => {});
-  const calls = scriptFetch((call, n) => { if (n === 1) setImmediate(() => mock.timers.tick(1500)); return azure("no", 500); });
+  const mocks = quiet();
+  const calls = scriptFetch((call) => (isCounter(call) ? slot(null) : assert.fail("no AI call expected")));
   const res = await handler(post(vetBody()));
-  logged.mock.restore();
-  assert.equal(res.status, 502);
-  assert.ok(calls.length >= 1 && calls.every((c) => c.url.startsWith("https://my-res.openai.azure.com/")));
-  assert.doesNotMatch(JSON.stringify(await res.json()), /secret detail|az-key/);
+  restore(mocks);
+  assert.equal(res.status, 429);
+  assert.match((await res.json()).error, /limit \(5 requests\)/);
+  assert.equal(calls.length, 1);
 });
 
-test("azure mode: an endpoint that is not an https Azure AI host is refused and nothing is sent", async () => {
-  for (const bad of ["http://my-res.openai.azure.com", "https://evil.example.com", "https://my-res.openai.azure.com.evil.io", "https://user:pw@my-res.openai.azure.com", "https://my-res.openai.azure.com:8443", ""]) {
+test("azure mode: an unreachable or odd usage counter fails closed", async () => {
+  for (const reply of [() => new Response("no", { status: 500 }), () => slot("7"), () => { throw new Error("down"); }]) {
+    const handler = await load(AZ);
+    const mocks = quiet();
+    const calls = scriptFetch((call) => (isCounter(call) ? reply() : assert.fail("no AI call expected")));
+    const res = await handler(post(vetBody()));
+    restore(mocks);
+    assert.equal(res.status, 503);
+    assert.equal(calls.length, 1);
+  }
+  const noDb = await load({ ...AZ, SUPABASE_SERVICE_ROLE_KEY: "" });
+  const mocks = quiet();
+  noFetch();
+  assert.equal((await noDb(post(vetBody()))).status, 503);
+  restore(mocks);
+});
+
+test("azure mode: a failing Azure, a refusal or a cut-off reply never falls back to the free providers, and error text is not passed on", async () => {
+  for (const reply of [() => claude("no", 500), () => claude(REVIEW, 200, "refusal"), () => claude(REVIEW, 200, "max_tokens")]) {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const handler = await load(AZ);
+    const mocks = quiet();
+    const calls = scriptFetch((call, n) => { if (n === 2) setImmediate(() => mock.timers.tick(1500)); return isCounter(call) ? slot(1) : reply(); });
+    const res = await handler(post(vetBody()));
+    restore(mocks);
+    mock.timers.reset();
+    assert.equal(res.status, 502);
+    assert.ok(calls.slice(1).length >= 1 && calls.slice(1).every((c) => c.url.startsWith("https://my-res.services.ai.azure.com/")));
+    assert.doesNotMatch(JSON.stringify(await res.json()), /secret detail|az-key/);
+  }
+});
+
+test("azure mode: an endpoint that is not an https Foundry host is refused and nothing is sent", async () => {
+  for (const bad of ["http://my-res.services.ai.azure.com", "https://evil.example.com", "https://my-res.services.ai.azure.com.evil.io", "https://user:pw@my-res.services.ai.azure.com", "https://my-res.services.ai.azure.com:8443", "https://my-res.openai.azure.com", ""]) {
     const handler = await load({ ...AZ, AZURE_AI_ENDPOINT: bad });
+    const mocks = quiet();
     noFetch();
     assert.equal((await handler(post(vetBody()))).status, 503, bad);
+    restore(mocks);
   }
   const noKey = await load({ ...AZ, AZURE_AI_KEY: "" });
+  const mocks = quiet();
   noFetch();
   assert.equal((await noKey(post(vetBody()))).status, 503);
+  restore(mocks);
 });
 
 test("kill switch: CENTRE_VETTING_AI=off sends nothing to any AI and says so", async () => {

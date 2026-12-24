@@ -336,8 +336,9 @@
   async function fetchBatch(strandKey, sections) {
     const { status, data } = await postJson({ password: getPassword(), action: "vet", strand: strandKey, sections }, VET_TIMEOUT_MS);
     if (status === 401) throw apiError("The password was not accepted.", { auth: true });
-    if (status !== 200) throw apiError(data.error || `The server returned an error (${status}). Please try again.`, { final: status === 400 });
+    if (status !== 200) throw apiError(data.error || `The server returned an error (${status}). Please try again.`, { final: [400, 429, 503].includes(status) });
     if (!Array.isArray(data.sections)) throw apiError("The server sent back an unexpected answer. Please try again.");
+    if (data.usage && Number.isInteger(data.usage.used)) state.usage = { used: data.usage.used, cap: data.usage.cap };
     return { sections: data.sections, light: isLightModel(data.model) };
   }
 

@@ -113,13 +113,21 @@ One server secret, `CENTRE_VETTING_AI`, has three positions:
 
 | Value | What happens |
 |---|---|
-| `azure` | Answers go only to your own Azure AI Foundry deployment. There is no fallback to the free providers: if Azure fails, the strand is "Not vetted". |
+| `azure` | Answers go only to your own Claude deployment on Microsoft Foundry. There is no fallback to the free providers: if Azure fails, the strand is "Not vetted". |
 | `off` | The kill switch. No answer is sent to any AI; the automatic checks and manual comments still work. |
 | unset or `free` | The free provider pool. |
 
-Azure mode also needs `AZURE_AI_ENDPOINT` (`https://<resource>.openai.azure.com`), `AZURE_AI_KEY` and
-`AZURE_AI_DEPLOYMENT`. The key is only ever sent to an https Azure AI host, never follows a redirect, and is never
-logged or returned.
+Azure mode needs `AZURE_AI_ENDPOINT` (`https://<resource>.services.ai.azure.com`), `AZURE_AI_DEPLOYMENT` and
+`AZURE_AI_KEY`, and the `ai_usage` table from `supabase/migrations/`.
+
+Safeguards in Azure mode:
+
+- The key is only sent to an https `*.services.ai.azure.com` host, never follows a redirect, and is never logged or
+  returned. `tools/azure-key.sh` copies it from Azure into the Supabase secret without showing it, and rotates it.
+- Every AI request first takes one of the day's slots (`CENTRE_VETTING_DAILY_CAP`, default 150). At the cap, or if the
+  counter cannot be reached, nothing is sent. The portal shows "AI requests today: N of cap".
+- Each request writes one audit line to the function log: strand, status, time taken, token counts and Azure's
+  request id. Never the answers, the prompt, the reply or a key.
 
 To switch: `npx supabase secrets set CENTRE_VETTING_AI=off --project-ref <ref>` (or edit the secret in the Supabase
 dashboard under Edge Functions, Secrets). To cut Azure off at the source, regenerate the keys of the Azure resource.
