@@ -17,3 +17,4 @@ returns integer language sql security definer set search_path = public as $$
 $$;
 revoke all on function public.ai_usage_take(text, integer) from public, anon, authenticated;
 grant execute on function public.ai_usage_take(text, integer) to service_role;
+revoke all on table public.ai_usage from public, anon, authenticated;
