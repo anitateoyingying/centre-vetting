@@ -21,7 +21,7 @@ const MISTRAL_API_KEY = Deno.env.get("MISTRAL_API_KEY") || "";
 //   CENTRE_VETTING_AI=off    no AI call at all (the kill switch)
 //   anything else / unset    the free provider pool below
 const AI_MODE = (Deno.env.get("CENTRE_VETTING_AI") || "free").trim().toLowerCase();
-const AZURE_KEY = Deno.env.get("AZURE_AI_KEY") || "";
+const AZURE_KEY = (Deno.env.get("AZURE_AI_KEY") || "").trim().replace(/^["']|["']$/g, ""); // a pasted key often carries a space, newline or quotes
 const AZURE_DEPLOYMENT = (Deno.env.get("AZURE_AI_DEPLOYMENT") || "").trim();
 // The key is only ever sent to an https Azure AI host of the owner's resource: anything else leaves Azure unusable.
 const AZURE_HOST = /^[a-z0-9][a-z0-9-]{1,62}\.services\.ai\.azure\.com$/;
