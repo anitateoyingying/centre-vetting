@@ -6,10 +6,10 @@
 set -euo pipefail
 action="${1:?set or rotate}"; rg="${2:?resource group}"; name="${3:?resource name}"
 ref="${SUPABASE_PROJECT_REF:?set SUPABASE_PROJECT_REF}"
-push() { # $1 = key1 or key2
-  npx supabase secrets set --project-ref "$ref" --env-file <(
-    printf 'AZURE_AI_KEY=%s\n' "$(az cognitiveservices account keys list -g "$rg" -n "$name" --query "$1" -o tsv)"
-  ) >/dev/null
+push() { # $1 = key1 or key2. The key is held in a shell variable only; it is an argument of one short-lived command.
+  local key
+  key="$(az cognitiveservices account keys list -g "$rg" -n "$name" --query "$1" -o tsv)"
+  npx supabase secrets set "AZURE_AI_KEY=$key" --project-ref "$ref" --yes >/dev/null
 }
 case "$action" in
   set) push key1 ;;
@@ -19,4 +19,4 @@ case "$action" in
     az cognitiveservices account keys regenerate -g "$rg" -n "$name" --key-name key2 >/dev/null ;;
   *) echo "use: set or rotate" >&2; exit 2 ;;
 esac
-echo "AZURE_AI_KEY updated in Supabase ($action). The key was not shown."
+echo "AZURE_AI_KEY updated in Supabase ($action). The key was not shown. Redeploy the function so it picks the new key up."
