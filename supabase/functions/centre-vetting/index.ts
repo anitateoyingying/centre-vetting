@@ -191,7 +191,7 @@ async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Pro
   try {
     const res = await fetch(`${AZURE_BASE}/anthropic/v1/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "api-key": AZURE_KEY, "anthropic-version": "2026-10-21" },
+      headers: { "Content-Type": "application/json", "api-key": AZURE_KEY, "x-api-key": AZURE_KEY, "anthropic-version": "2026-10-21" },
       body: JSON.stringify(body),
       redirect: "error", // the key never follows a redirect to another host
       signal,

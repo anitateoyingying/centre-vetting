@@ -335,6 +335,7 @@ test("azure mode: one slot is taken, then answers go only to the owner's Claude 
   assert.deepEqual(calls.map((c) => c.url), ["https://proj.supabase.co/rest/v1/rpc/ai_usage_take", "https://my-res.services.ai.azure.com/anthropic/v1/messages"]);
   assert.deepEqual(calls[0].body, { p_tool: "centre-vetting", p_cap: 5 });
   assert.equal(calls[1].headers["api-key"], "az-key");
+  assert.equal(calls[1].headers["x-api-key"], "az-key"); // this Foundry resource rejected api-key alone
   assert.equal(calls[1].headers["anthropic-version"], "2026-10-21");
   assert.equal(calls[1].body.model, "claude-sonnet-5-6");
   assert.ok(!("temperature" in calls[1].body) && !("thinking" in calls[1].body));
