@@ -198,7 +198,7 @@ async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Pro
     });
     const data = await res.json().catch(() => ({}));
     // On a rejected key, log its shape only (length and character classes), never any of its characters.
-    const shape = res.status === 401 ? ` (key: ${AZURE_KEY.length} chars, ${/^[0-9a-f]+$/i.test(AZURE_KEY) ? "hex" : /^[A-Za-z0-9]+$/.test(AZURE_KEY) ? "letters and digits" : "has other characters"})` : "";
+    const shape = res.status === 401 ? ` (key: ${AZURE_KEY.length} chars, ${/^[0-9a-f]+$/i.test(AZURE_KEY) ? "hex" : /^[A-Za-z0-9]+$/.test(AZURE_KEY) ? "letters and digits" : "has other characters"}; Azure said: ${String(data?.error?.message ?? "").slice(0, 200)})` : "";
     if (!res.ok) return { error: `Azure HTTP ${res.status} ${data?.error?.type || ""}${shape}`.trim(), quota: res.status === 429 };
     lastAzureUsage = {
       input: Number(data?.usage?.input_tokens) || 0, output: Number(data?.usage?.output_tokens) || 0,
