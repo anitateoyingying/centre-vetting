@@ -90,6 +90,15 @@ async function mockApi(page, opts = {}) {
   await page.route(API_GLOB, async (route) => {
     if (route.request().method() === "OPTIONS") return route.fulfill(json(204, {}));
     const body = JSON.parse(route.request().postData());
+    // the AI usage card: opts.ai is the server's status (kept out of `calls`, which tests count)
+    if (body.action === "status" || body.action === "settings") {
+      if (body.password !== PASSWORD || !opts.ai) return route.fulfill(json(opts.ai ? 401 : 503, { error: "not available" }));
+      if (body.action === "settings") {
+        opts.aiSaved = [...(opts.aiSaved || []), body];
+        opts.ai = { ...opts.ai, usage: { ...opts.ai.usage, ...("on" in body ? { on: body.on } : {}), ...("cap" in body ? { cap: body.cap } : {}), ...("budgetUsd" in body ? { budgetUsd: body.budgetUsd } : {}) } };
+      }
+      return route.fulfill(json(200, opts.ai));
+    }
     calls.push(body);
     if (body.password !== PASSWORD || (opts.vetStatus === 401 && body.action === "vet")) return route.fulfill(json(401, { error: "Incorrect password" }));
     if (body.action === "verify") return route.fulfill(json(200, { ok: true }));
@@ -291,6 +300,42 @@ test("completeness: tiles, grid chips and Band 1 call-out match the report", { s
   assert.equal(calls.filter((c) => c.action === "vet").length, 0, "nothing is sent before Vet report is clicked");
   assert.deepEqual(errors, []);
   await context.close();
+});
+
+const AI_STATUS = { mode: "azure", admin: true, usage: { on: true, cap: 150, budgetUsd: 30, usedToday: 14, tokensToday: 61200, monthRequests: 43, monthInputTokens: 400000, monthOutputTokens: 112000, monthUsd: 1.92 } };
+
+test("AI usage card: shows the numbers, and the owner can switch the AI off and change the limits", { skip }, async () => {
+  const opts = { ai: AI_STATUS };
+  const { page, context, errors } = await newPage(opts);
+  await unlock(page);
+  await page.waitForSelector("#ai-card:not(.hidden)");
+  assert.match(await page.textContent(".ai-summary"), /AI vetting is on\. Today: 14 of 150 requests, 61,200 tokens\. This month: 43 requests, 512,000 tokens, about US\$1\.92 of the US\$30\.00 budget\./);
+  await page.click('[data-fid="ai-toggle"]');
+  await page.waitForSelector('[data-fid="ai-toggle"]:has-text("Switch AI on")');
+  assert.match(await page.textContent(".ai-summary"), /AI vetting is switched off/);
+  await page.fill('[data-fid="ai-cap"]', "40");
+  await page.fill('[data-fid="ai-budget"]', "12.5");
+  await page.click('[data-fid="ai-save"]');
+  await page.waitForSelector('.ai-summary:has-text("of 40 requests")');
+  assert.deepEqual(opts.aiSaved.map(({ on, cap, budgetUsd }) => ({ on, cap, budgetUsd })), [{ on: false, cap: undefined, budgetUsd: undefined }, { on: undefined, cap: 40, budgetUsd: 12.5 }]);
+  assert.match(await page.textContent(".ai-summary"), /of 40 requests.*US\$12\.50 budget/);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("AI usage card: other users see the numbers without the controls; on the free models it says so", { skip }, async () => {
+  const user = await newPage({ ai: { ...AI_STATUS, admin: false } });
+  await unlock(user.page);
+  await user.page.waitForSelector("#ai-card:not(.hidden)");
+  assert.equal(await user.page.locator('[data-fid="ai-toggle"]').count(), 0);
+  assert.match(await user.page.textContent("#ai-card"), /Only the owner password/);
+  await user.context.close();
+  const free = await newPage({ ai: { mode: "free", admin: true } });
+  await unlock(free.page);
+  await free.page.waitForSelector("#ai-card:not(.hidden)");
+  assert.match(await free.page.textContent(".ai-summary"), /free models/);
+  assert.equal(await free.page.locator('[data-fid="ai-toggle"]').count(), 0);
+  await free.context.close();
 });
 
 test("vetting: a strand answered by a lighter fallback model says so", { skip }, async () => {

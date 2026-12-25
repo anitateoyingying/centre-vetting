@@ -637,3 +637,9 @@ mark.hl.is-active { background: var(--hl-active); box-shadow: inset 0 -3px 0 var
   .export-bar button { width: 100%; }
   .field { max-width: none; }
 }
+
+/* AI usage card */
+.ai-summary { margin: 0.6rem 0 0.5rem; }
+.ai-bar { width: 100%; height: 0.7rem; accent-color: var(--accent); }
+.ai-field { display: inline-flex; flex-direction: column; gap: 0.15rem; font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); }
+.ai-field input { width: 9rem; }

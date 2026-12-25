@@ -1,0 +1,55 @@
+name: AI usage alert
+
+# Every hour: reads the portal's AI usage (numbers only, with a token that opens nothing else) and opens an issue,
+# assigned to the repository owner, the first time the month's budget passes 50%, 80% and 100%, when a day's request
+# limit is reached, or when the usage numbers cannot be read. GitHub emails the assignee and everyone watching.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      STATUS_TOKEN: ${{ secrets.AI_STATUS_TOKEN }}
+      API: https://hrbhwnscjeokaovoivmn.supabase.co/functions/v1/centre-vetting
+    steps:
+      - name: Check usage and raise an issue when a level is passed
+        run: |
+          set -euo pipefail
+          raise() { # $1 = title (also the de-duplication key), $2 = body
+            gh label create ai-usage --color B60205 --description "AI usage alerts" 2>/dev/null || true
+            if [ "$(gh issue list --state all --label ai-usage --search "\"$1\" in:title" --json number --jq length)" = "0" ]; then
+              gh issue create --title "$1" --body "$2" --label ai-usage --assignee "$OWNER"
+            fi
+          }
+          body=$(jq -n --arg t "$STATUS_TOKEN" '{action: "status", token: $t}')
+          reply=$(curl -sS --max-time 40 -X POST "$API" -H "Content-Type: application/json" -d "$body" || true)
+          month=$(TZ=Asia/Singapore date +%Y-%m); day=$(TZ=Asia/Singapore date +%Y-%m-%d)
+          mode=$(jq -r '.mode // empty' <<<"$reply" 2>/dev/null || true)
+          if [ -z "$mode" ]; then
+            raise "AI usage could not be read on $day" "The hourly check could not read the portal's AI usage numbers. Open the portal's AI usage card to check, and look at the function's logs."
+            exit 0
+          fi
+          [ "$mode" = "azure" ] || { echo "Mode is $mode: nothing is metered."; exit 0; }
+          pct=$(jq -r '.usage | if .budgetUsd > 0 then (.monthUsd / .budgetUsd * 100 | floor) else 100 end' <<<"$reply")
+          used=$(jq -r '.usage.usedToday' <<<"$reply"); cap=$(jq -r '.usage.cap' <<<"$reply")
+          echo "Month: $pct% of budget. Today: $used of $cap requests."
+          for level in 100 80 50; do
+            if [ "$pct" -ge "$level" ]; then
+              note="The portal's AI has used $pct% of this month's budget."
+              [ "$level" = "100" ] && note="$note AI vetting has stopped by itself. To continue, raise the monthly budget in the portal's AI usage card (owner password)."
+              raise "AI usage: $level% of the $month budget reached" "$note To stop the AI at any time, use Switch AI off in the same card."
+              break
+            fi
+          done
+          if [ "$cap" -gt 0 ] && [ "$used" -ge "$cap" ]; then
+            raise "AI usage: daily request limit reached on $day" "All $cap AI requests for $day were used, so AI vetting has stopped until midnight (Singapore time). If this was not you or your team, switch the AI off in the portal's AI usage card and change the portal password."
+          fi

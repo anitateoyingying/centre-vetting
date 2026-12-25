@@ -39,10 +39,17 @@ const AZURE_READY = !!(AZURE_BASE && AZURE_KEY && /^[\w.-]{1,64}$/.test(AZURE_DE
 // atomic increment), so a leaked portal password cannot run up a bill. If the counter cannot be reached, nothing is sent.
 const SUPABASE_URL = (Deno.env.get("SUPABASE_URL") || "").replace(/\/+$/, "");
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-const capSetting = Number(Deno.env.get("CENTRE_VETTING_DAILY_CAP") ?? "150");
-const DAILY_CAP = Number.isFinite(capSetting) && capSetting >= 0 ? Math.floor(capSetting) : 0;
-const CAP_REACHED = `Today's AI limit (${DAILY_CAP} requests) has been reached. It resets at midnight, Singapore time.`;
+const MASTER_PASSWORD = Deno.env.get("MASTER_PASSWORD") || "";
+// Lets the scheduled usage check read the numbers (and nothing else) without holding a portal password.
+const STATUS_TOKEN = Deno.env.get("CENTRE_VETTING_STATUS_TOKEN") || "";
+const PRICE_IN = 2, PRICE_OUT = 10; // US$ per million tokens, Claude Sonnet 5.6: used for the estimates and the budget stop
+const TOOL = "centre-vetting";
 const COUNTER_DOWN = "The AI usage counter could not be reached, so no answers were sent to the AI. Please try again.";
+const REFUSED: Record<string, string> = {
+  off: "AI vetting is switched off by the owner. The automatic checks and your own comments still work.",
+  budget: "This month's AI budget has been used up, so AI vetting has stopped. The owner can raise the budget.",
+  cap: "Today's AI request limit has been reached. It resets at midnight, Singapore time.",
+};
 const AI_OFF = "AI vetting is switched off. The automatic checks and your own comments still work.";
 const AZURE_NOT_SET = "AI vetting is not set up correctly on the server. No answers were sent to any AI.";
 // Each model has its own free daily quota, so more models = more free capacity. Vetting quality matters more than
@@ -201,7 +208,7 @@ async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Pro
     const shape = res.status === 401 ? ` (key: ${AZURE_KEY.length} chars, ${/^[0-9a-f]+$/i.test(AZURE_KEY) ? "hex" : /^[A-Za-z0-9]+$/.test(AZURE_KEY) ? "letters and digits" : "has other characters"}; Azure said: ${String(data?.error?.message ?? "").slice(0, 200)})` : "";
     if (!res.ok) return { error: `Azure HTTP ${res.status} ${data?.error?.type || ""}${shape}`.trim(), quota: res.status === 429 };
     lastAzureUsage = {
-      input: Number(data?.usage?.input_tokens) || 0, output: Number(data?.usage?.output_tokens) || 0,
+      input: (lastAzureUsage?.input ?? 0) + (Number(data?.usage?.input_tokens) || 0), output: (lastAzureUsage?.output ?? 0) + (Number(data?.usage?.output_tokens) || 0),
       requestId: res.headers.get("apim-request-id") || res.headers.get("request-id") || "",
     };
     if (data?.stop_reason !== "end_turn") return { error: `Azure: stopped early (${String(data?.stop_reason).slice(0, 40)})` };
@@ -222,22 +229,43 @@ async function callAzure(prompt: Prompt, parse: Parse, signal: AbortSignal): Pro
   }
 }
 
-// Takes one of today's AI slots. Returns the count used so far, null when the cap is reached, "down" on any failure.
-async function takeDailySlot(): Promise<number | null | "down"> {
-  if (!SUPABASE_URL || !SERVICE_KEY) return "down";
+// Calls one of the usage functions in the database with the service key. null on any failure.
+async function rpc(name: string, args: Record<string, unknown>): Promise<unknown | null> {
+  if (!SUPABASE_URL || !SERVICE_KEY) return null;
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ai_usage_take`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` },
-      body: JSON.stringify({ p_tool: "centre-vetting", p_cap: DAILY_CAP }),
+      body: JSON.stringify(args),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return "down";
-    const used: unknown = await res.json();
-    return used === null ? null : Number.isInteger(used) ? used as number : "down";
+    return res.ok ? (await res.json().catch(() => null)) ?? {} : null;
   } catch {
-    return "down";
+    return null;
   }
+}
+type Status = { reason?: string; on: boolean; cap: number; budgetUsd: number; usedToday: number; tokensToday: number; monthRequests: number; monthInputTokens: number; monthOutputTokens: number; monthUsd: number };
+const prices = { p_tool: TOOL, p_in_price: PRICE_IN, p_out_price: PRICE_OUT };
+const isStatus = (v: unknown): v is Status => !!v && typeof v === "object" && typeof (v as Status).on === "boolean" && Number.isFinite(Number((v as Status).usedToday));
+
+// What the page and the scheduled check see: the numbers, the switch and which mode the server is in.
+async function statusResponse(admin: boolean): Promise<Response> {
+  const st = AI_MODE === "azure" ? await rpc("ai_status", prices) : null;
+  if (AI_MODE === "azure" && !isStatus(st)) return json({ error: COUNTER_DOWN }, 503);
+  return json({ mode: AI_MODE, admin, ...(isStatus(st) ? { usage: st } : {}) });
+}
+
+// Owner settings (master password only). Each value is checked; a missing one is left as it is.
+async function saveSettings(body: Record<string, unknown>): Promise<Response> {
+  const whole = (v: unknown, max: number) => (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= max ? v as number : undefined);
+  const amount = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 10000 ? Math.round(v * 100) / 100 : undefined);
+  const given = { on: body.on, cap: body.cap, budgetUsd: body.budgetUsd };
+  const next = { p_on: typeof given.on === "boolean" ? given.on : undefined, p_cap: whole(given.cap, 5000), p_budget: amount(given.budgetUsd) };
+  const bad = (Object.keys(given) as (keyof typeof given)[]).some((k, i) => given[k] !== undefined && Object.values(next)[i] === undefined);
+  if (bad) return json({ error: "Settings not saved: the switch must be on or off, the daily limit 0 to 5000, the monthly budget US$0 to 10000." }, 400);
+  if ((await rpc("ai_settings_set", { p_tool: TOOL, p_on: next.p_on ?? null, p_cap: next.p_cap ?? null, p_budget: next.p_budget ?? null })) === null) return json({ error: COUNTER_DOWN }, 503);
+  console.log(JSON.stringify({ event: "centre-vetting.settings", on: next.p_on ?? "same", cap: next.p_cap ?? "same", budgetUsd: next.p_budget ?? "same" }));
+  return statusResponse(true);
 }
 
 function buildAttempts(prompt: Prompt, parse: Parse): Attempt[] {
@@ -305,33 +333,38 @@ async function vet(strand: string, sections: VetSection[], skip: number): Promis
   // Checked before the prompt is built: when the switch is off, or Azure is chosen but not usable, nothing is sent
   // anywhere. Azure mode never falls back to the free providers.
   if (AI_MODE === "off") return json({ error: AI_OFF, aiOff: true }, 503);
-  let used: number | null = null;
+  let gate: Status | null = null;
   if (AI_MODE === "azure") {
     if (!AZURE_READY) {
       console.error("centre-vetting: CENTRE_VETTING_AI=azure but AZURE_AI_ENDPOINT, AZURE_AI_KEY or AZURE_AI_DEPLOYMENT is missing or not valid");
       return json({ error: AZURE_NOT_SET }, 503);
     }
-    const slot = await takeDailySlot();
-    if (slot === "down") {
+    const reply = await rpc("ai_gate", prices);
+    if (!isStatus(reply) || !reply.reason || (reply.reason !== "ok" && !REFUSED[reply.reason])) {
       console.error("centre-vetting: usage counter unreachable; request refused");
       return json({ error: COUNTER_DOWN }, 503);
     }
-    if (slot === null) {
-      console.error(`centre-vetting: daily cap of ${DAILY_CAP} reached; request refused`);
-      return json({ error: CAP_REACHED, capReached: true }, 429);
+    if (reply.reason !== "ok") {
+      console.error(`centre-vetting: request refused (${reply.reason})`);
+      return json({ error: REFUSED[reply.reason], refused: reply.reason, usage: reply }, reply.reason === "off" ? 503 : 429);
     }
-    used = slot;
+    gate = reply;
   }
   const prompt = buildPrompt(strand, sections, RUBRIC, GUIDANCE);
   // A reply that misses a requested band counts as a provider failure, so it is retried or handed to the next model.
   const parse: Parse = (value) => (isCompleteReview(value, sections) ? sanitiseResult(value, sections) : null);
   const started = Date.now();
   lastAzureUsage = null;
-  const res = await runPool(buildAttempts(prompt, parse), skip, () => (used === null ? {} : { usage: { used, cap: DAILY_CAP } }));
+  const spent = () => (lastAzureUsage ? { input: lastAzureUsage.input, output: lastAzureUsage.output } : { input: 0, output: 0 });
+  const res = await runPool(buildAttempts(prompt, parse), skip, () => (gate ? { usage: { ...gate, used: gate.usedToday, tokensToday: gate.tokensToday + spent().input + spent().output } } : {}));
+  // Tokens are counted even when the reply could not be used: they were still billed.
+  if (gate && (spent().input || spent().output) && (await rpc("ai_usage_add", { p_tool: TOOL, p_in: spent().input, p_out: spent().output })) === null) {
+    console.error("centre-vetting: token count could not be saved");
+  }
   // Audit line: who-less metadata only. Never the answers, the prompt, the reply or a key.
   if (AI_MODE === "azure") {
     console.log(JSON.stringify({
-      event: "centre-vetting.vet", strand, status: res.status, ms: Date.now() - started, usedToday: used, cap: DAILY_CAP,
+      event: "centre-vetting.vet", strand, status: res.status, ms: Date.now() - started, usedToday: gate?.usedToday ?? 0, cap: gate?.cap ?? 0,
       inputTokens: lastAzureUsage?.input ?? 0, outputTokens: lastAzureUsage?.output ?? 0, requestId: lastAzureUsage?.requestId ?? "",
     }));
   }
@@ -373,9 +406,14 @@ async function handle(req: Request): Promise<Response> {
     return json({ error: "Invalid JSON body" }, 400);
   }
 
+  // The scheduled usage check holds a token that opens the numbers and nothing else.
+  if (body.action === "status" && STATUS_TOKEN && passwordOk(body.token, [STATUS_TOKEN])) return await statusResponse(false);
   if (!passwordOk(body.password, PASSWORDS)) return json({ error: "Incorrect password" }, 401);
+  const admin = !!MASTER_PASSWORD && passwordOk(body.password, [MASTER_PASSWORD]);
   if (body.action === "verify") return json({ ok: true });
-  if (body.action !== "vet") return json({ error: 'Unknown action. Use "verify" or "vet".' }, 400);
+  if (body.action === "status") return await statusResponse(admin);
+  if (body.action === "settings") return admin && AI_MODE === "azure" ? await saveSettings(body) : json({ error: "Only the owner can change the AI settings." }, 403);
+  if (body.action !== "vet") return json({ error: 'Unknown action. Use "verify", "status", "settings" or "vet".' }, 400);
 
   const request = validateVetRequest(body);
   if (!request.ok) return json({ error: request.error }, 400);

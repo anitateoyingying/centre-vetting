@@ -308,32 +308,40 @@ test("an unexpected failure still returns a JSON error with CORS headers", async
   assert.match((await res.json()).error, /Something went wrong/);
 });
 
-// ---- Azure AI Foundry mode (Claude), the daily cap and the kill switch ----
+// ---- Azure AI Foundry mode (Claude), the owner's limits and the kill switch ----
 const AZ = {
   ...ENV, CENTRE_VETTING_AI: "azure", AZURE_AI_ENDPOINT: "https://my-res.services.ai.azure.com/", AZURE_AI_KEY: "az-key",
-  AZURE_AI_DEPLOYMENT: "claude-sonnet-5-6", SUPABASE_URL: "https://proj.supabase.co", SUPABASE_SERVICE_ROLE_KEY: "svc-key", CENTRE_VETTING_DAILY_CAP: "5",
+  AZURE_AI_DEPLOYMENT: "claude-sonnet-5-6", SUPABASE_URL: "https://proj.supabase.co", SUPABASE_SERVICE_ROLE_KEY: "svc-key", CENTRE_VETTING_STATUS_TOKEN: "status-token",
 };
 const claude = (value, status = 200, stop = "end_turn") => new Response(JSON.stringify(status === 200
   ? { stop_reason: stop, usage: { input_tokens: 11, output_tokens: 7 }, content: [{ type: "thinking", thinking: "" }, { type: "text", text: JSON.stringify(value) }] }
   : { error: { type: "x_error", message: "secret detail" } }), { status, headers: { "apim-request-id": "req-1" } });
-const isCounter = (call) => call.url === "https://proj.supabase.co/rest/v1/rpc/ai_usage_take";
-const slot = (used) => new Response(JSON.stringify(used));
+const rpcName = (call) => (/^https:\/\/proj\.supabase\.co\/rest\/v1\/rpc\/(\w+)$/.exec(call.url) || [])[1];
+const STATUS = { on: true, cap: 5, budgetUsd: 30, usedToday: 3, tokensToday: 100, monthRequests: 9, monthInputTokens: 900, monthOutputTokens: 300, monthUsd: 0.0048 };
+const db = (value) => new Response(JSON.stringify(value));
+// Scripted database: the gate answers `gate`, everything else succeeds. Anything not a database call goes to `ai`.
+const world = (gate, ai) => scriptFetch((call, n) => {
+  const name = rpcName(call);
+  return name === "ai_gate" ? (typeof gate === "function" ? gate() : db(gate)) : name === "ai_status" ? db(STATUS) : name ? db(null) : ai(call, n);
+});
 const quiet = () => [mock.method(console, "log", () => {}), mock.method(console, "error", () => {})];
 const restore = (mocks) => mocks.forEach((m) => m.mock.restore());
 
-test("azure mode: one slot is taken, then answers go only to the owner's Claude deployment, and the audit line holds no content", async () => {
+test("azure mode: the gate is asked, answers go only to the owner's Claude deployment, tokens are counted, and the audit line holds no content", async () => {
   const handler = await load(AZ);
   const [logged, errors] = quiet();
-  const calls = scriptFetch((call) => (isCounter(call) ? slot(3) : claude(REVIEW)));
+  const calls = world({ ...STATUS, reason: "ok" }, () => claude(REVIEW));
   const res = await handler(post(vetBody()));
   const body = await res.json();
   const line = String(logged.mock.calls[0].arguments[0]);
   restore([logged, errors]);
   assert.equal(res.status, 200);
   assert.equal(body.model, "azure:claude-sonnet-5-6");
-  assert.deepEqual(body.usage, { used: 3, cap: 5 });
-  assert.deepEqual(calls.map((c) => c.url), ["https://proj.supabase.co/rest/v1/rpc/ai_usage_take", "https://my-res.services.ai.azure.com/anthropic/v1/messages"]);
-  assert.deepEqual(calls[0].body, { p_tool: "centre-vetting", p_cap: 5 });
+  assert.equal(body.usage.used, 3);
+  assert.equal(body.usage.tokensToday, 118);
+  assert.deepEqual(calls.map((c) => rpcName(c) || c.url), ["ai_gate", "https://my-res.services.ai.azure.com/anthropic/v1/messages", "ai_usage_add"]);
+  assert.deepEqual(calls[0].body, { p_tool: "centre-vetting", p_in_price: 2, p_out_price: 10 });
+  assert.deepEqual(calls[2].body, { p_tool: "centre-vetting", p_in: 11, p_out: 7 });
   assert.equal(calls[1].headers["api-key"], "az-key");
   assert.equal(calls[1].headers["x-api-key"], "az-key"); // this Foundry resource rejected api-key alone
   assert.equal(calls[1].headers["anthropic-version"], "2026-10-21");
@@ -343,22 +351,24 @@ test("azure mode: one slot is taken, then answers go only to the owner's Claude 
   assert.doesNotMatch(line, /monthly curriculum|az-key|svc-key/);
 });
 
-test("azure mode: the daily cap refuses the request before anything is sent to the AI", async () => {
-  const handler = await load(AZ);
-  const mocks = quiet();
-  const calls = scriptFetch((call) => (isCounter(call) ? slot(null) : assert.fail("no AI call expected")));
-  const res = await handler(post(vetBody()));
-  restore(mocks);
-  assert.equal(res.status, 429);
-  assert.match((await res.json()).error, /limit \(5 requests\)/);
-  assert.equal(calls.length, 1);
+test("azure mode: switched off, over the monthly budget or at the daily limit, nothing is sent to the AI", async () => {
+  for (const [reason, status, words] of [["off", 503, /switched off by the owner/], ["budget", 429, /budget has been used up/], ["cap", 429, /request limit/]]) {
+    const handler = await load(AZ);
+    const mocks = quiet();
+    const calls = world({ ...STATUS, reason }, () => assert.fail("no AI call expected"));
+    const res = await handler(post(vetBody()));
+    restore(mocks);
+    assert.equal(res.status, status, reason);
+    assert.match((await res.json()).error, words);
+    assert.equal(calls.length, 1);
+  }
 });
 
 test("azure mode: an unreachable or odd usage counter fails closed", async () => {
-  for (const reply of [() => new Response("no", { status: 500 }), () => slot("7"), () => { throw new Error("down"); }]) {
+  for (const gate of [() => new Response("no", { status: 500 }), () => db({ on: true }), () => db({ ...STATUS, reason: "surprise" }), () => db(7), () => { throw new Error("down"); }]) {
     const handler = await load(AZ);
     const mocks = quiet();
-    const calls = scriptFetch((call) => (isCounter(call) ? reply() : assert.fail("no AI call expected")));
+    const calls = world(gate, () => assert.fail("no AI call expected"));
     const res = await handler(post(vetBody()));
     restore(mocks);
     assert.equal(res.status, 503);
@@ -376,14 +386,46 @@ test("azure mode: a failing Azure, a refusal or a cut-off reply never falls back
     mock.timers.enable({ apis: ["setTimeout"] });
     const handler = await load(AZ);
     const mocks = quiet();
-    const calls = scriptFetch((call, n) => { if (n === 2) setImmediate(() => mock.timers.tick(1500)); return isCounter(call) ? slot(1) : reply(); });
+    const calls = world({ ...STATUS, reason: "ok" }, (call, n) => { if (n === 2) setImmediate(() => mock.timers.tick(1500)); return reply(); });
     const res = await handler(post(vetBody()));
     restore(mocks);
     mock.timers.reset();
     assert.equal(res.status, 502);
-    assert.ok(calls.slice(1).length >= 1 && calls.slice(1).every((c) => c.url.startsWith("https://my-res.services.ai.azure.com/")));
+    assert.ok(calls.every((c) => rpcName(c) || c.url.startsWith("https://my-res.services.ai.azure.com/")));
     assert.doesNotMatch(JSON.stringify(await res.json()), /secret detail|az-key/);
   }
+});
+
+test("status: any portal password or the status token reads the numbers; only the master password is the owner", async () => {
+  const handler = await load(AZ);
+  world(null, () => assert.fail("no AI call expected"));
+  const ask = async (body) => { const res = await handler(post(body)); return [res.status, await res.json()]; };
+  const [s1, user] = await ask({ password: "vetting-pw", action: "status" });
+  const [, owner] = await ask({ password: "master-pw", action: "status" });
+  const [s3, bot] = await ask({ token: "status-token", action: "status" });
+  assert.deepEqual([s1, user.admin, user.usage.monthUsd, user.mode], [200, false, 0.0048, "azure"]);
+  assert.equal(owner.admin, true);
+  assert.deepEqual([s3, bot.admin, bot.usage.usedToday], [200, false, 3]);
+  assert.equal((await ask({ token: "wrong", action: "status" }))[0], 401);
+  assert.equal((await ask({ token: "status-token", action: "vet" }))[0], 401, "the token opens nothing else");
+  assert.equal((await ask({ token: "status-token", action: "settings", on: false }))[0], 401);
+});
+
+test("settings: only the master password can change them, and odd values are refused before the database is touched", async () => {
+  const handler = await load(AZ);
+  const mocks = quiet();
+  const calls = world(null, () => assert.fail("no AI call expected"));
+  assert.equal((await handler(post({ password: "vetting-pw", action: "settings", on: false }))).status, 403);
+  assert.equal(calls.length, 0);
+  for (const bad of [{ on: "no" }, { cap: -1 }, { cap: 1.5 }, { cap: 99999 }, { budgetUsd: "30" }, { budgetUsd: -5 }, { budgetUsd: 1e9 }]) {
+    assert.equal((await handler(post({ password: "master-pw", action: "settings", ...bad }))).status, 400, JSON.stringify(bad));
+  }
+  assert.equal(calls.length, 0);
+  const res = await handler(post({ password: "master-pw", action: "settings", on: false, budgetUsd: 12.345 }));
+  restore(mocks);
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls[0].body, { p_tool: "centre-vetting", p_on: false, p_cap: null, p_budget: 12.35 });
+  assert.equal((await res.json()).admin, true);
 });
 
 test("azure mode: an endpoint that is not an https Foundry host is refused and nothing is sent", async () => {

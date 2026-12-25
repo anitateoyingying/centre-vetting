@@ -157,6 +157,8 @@
     }
   }
 
+  SA.api = (body) => postJson({ password: getPassword(), ...body }, VERIFY_TIMEOUT_MS);
+
   // ===== password gate (own session key; the master password also unlocks the other tools) =====
   const gate = $("#gate"), app = $("#app");
   const getPassword = () => sessionStorage.getItem(SESSION_KEY) || "";
@@ -189,6 +191,7 @@
     gate.classList.add("hidden");
     app.classList.remove("hidden");
     if (state.report) SA.refresh(); // text boxes are sized while visible
+    SA.aiPanel.load();
   }
 
   $("#gate-form").addEventListener("submit", async (e) => {
@@ -338,7 +341,6 @@
     if (status === 401) throw apiError("The password was not accepted.", { auth: true });
     if (status !== 200) throw apiError(data.error || `The server returned an error (${status}). Please try again.`, { final: [400, 429, 503].includes(status) });
     if (!Array.isArray(data.sections)) throw apiError("The server sent back an unexpected answer. Please try again.");
-    if (data.usage && Number.isInteger(data.usage.used)) state.usage = { used: data.usage.used, cap: data.usage.cap };
     return { sections: data.sections, light: isLightModel(data.model) };
   }
 
@@ -424,6 +426,8 @@
     } catch (err) {
       setVet(strandKey, { status: "failed", error: err.message });
       if (err.auth) throw err;
+    } finally {
+      SA.aiPanel.load(); // the numbers move with every request
     }
   }
 

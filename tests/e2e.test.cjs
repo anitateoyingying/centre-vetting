@@ -124,7 +124,7 @@ async function answerApi(route, net) {
   const request = route.request();
   const body = JSON.parse(request.postData());
   const call = { body, status: 0, cors: "" };
-  net.api.push(call);
+  if (body.action !== "status") net.api.push(call); // the AI usage card's own request is not part of the flows counted here
   if (net.mode === "offline") return route.abort("internetdisconnected");
   if (net.mode === "hang") return undefined; // never answered: the page's own timeout has to end it
   const sent = net.mode === "bad" ? { ...body, strand: "9.9Z" } : body;

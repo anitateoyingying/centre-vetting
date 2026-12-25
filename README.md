@@ -118,14 +118,19 @@ One server secret, `CENTRE_VETTING_AI`, has three positions:
 | unset or `free` | The free provider pool. |
 
 Azure mode needs `AZURE_AI_ENDPOINT` (`https://<resource>.services.ai.azure.com`), `AZURE_AI_DEPLOYMENT` and
-`AZURE_AI_KEY`, and the `ai_usage` table from `supabase/migrations/`.
+`AZURE_AI_KEY`, and the tables and functions in `supabase/migrations/`. Secrets reach the function at the next deploy.
 
 Safeguards in Azure mode:
 
 - The key is only sent to an https `*.services.ai.azure.com` host, never follows a redirect, and is never logged or
   returned. `tools/azure-key.sh` copies it from Azure into the Supabase secret without showing it, and rotates it.
-- Every AI request first takes one of the day's slots (`CENTRE_VETTING_DAILY_CAP`, default 150). At the cap, or if the
-  counter cannot be reached, nothing is sent. The portal shows "AI requests today: N of cap".
+- Every AI request first asks the database gate: the owner's switch, the monthly budget (an estimate from the token
+  counts) and the day's request limit. Refused by any of them, or if the gate cannot be reached, nothing is sent.
+- The "AI usage" card on the page shows requests and tokens for today and the month. With the master password it
+  also has the on/off switch, the daily limit and the monthly budget; changes apply at once.
+- `.github/workflows/ai-usage-alert.yml` checks the numbers every hour with a token that opens nothing else and
+  opens an issue, assigned to the repository owner, at 50%, 80% and 100% of the month's budget and when a day's
+  limit is reached.
 - Each request writes one audit line to the function log: strand, status, time taken, token counts and Azure's
   request id. Never the answers, the prompt, the reply or a key.
 
